@@ -46,13 +46,24 @@ int endWith(const char *originString, char *end) {
     
     int n = strlen(end);
     int m = strlen(originString);
-    int i;
-    for (i = 0; i < n; i++) {
+    //int i;
+    for (int i = 0; i < n; i++) {
+
+      if(m-i-1>=0&&n-i-1>=0){
+
+         
+        printf("o:%d e:%d\n",originString[m-i-1],end[n-i-1]); 
         if (originString[m-i-1] != end[n-i-1]) {
-            return 1;
+
+            return 0;
+        }
+      }else{
+
+        break;
+
         }
     }
-    return 0;
+    return 1;
 }
 
 int ff_overlay_row_44_sse4(uint8_t *d, uint8_t *da, uint8_t *s, uint8_t *a,

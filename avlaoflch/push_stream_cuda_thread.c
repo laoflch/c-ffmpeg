@@ -38,20 +38,6 @@
 
 
 
-#define ENCODE_ALIGN_BITS 0x40
-#define R 0
-#define G 1
-#define B 2
-#define A 3
-#define AR(c)  ( (c)>>24)
-#define AG(c)  (((c)>>16)&0xFF)
-#define AB(c)  (((c)>>8) &0xFF)
-#define AA(c)  ((0xFF-(c)) &0xFF)
-
-#define DEFAULT_AUDIO_THREADS 1 
-#define DEFAULT_VIDEO_THREADS 1 
-
-
 
 static pthread_mutex_t out_lock;
 
@@ -321,7 +307,8 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
 
   }else {
     ist->dec = avcodec_find_decoder(par->codec_id);
-
+    
+    
   }
 
   //ist->dec = avcodec_find_decoder_by_name("hevc_cuvid");
@@ -356,21 +343,25 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
     return ; 
   }
   //printf("decodec_id:%d sample_fmt%d channel_layout: %"PRId64"\n",ist->dec_ctx->codec_id,ist->dec_ctx->sample_fmt,av_get_default_channel_layout(8));
-  //      printf("AVStream time_base:{%d %d} bit_rate:%d\n",st->time_base.den,st->time_base.num,st->codecpar->bit_rate);
+  //par->sample_rate=24000;
+        printf("AVStream time_base:{%d %d} p_framerate:%d  bit_rate:%d\n",st->time_base.den,st->time_base.num,par->sample_rate,st->codecpar->bit_rate);
 
   ret = avcodec_parameters_to_context(ist->dec_ctx, par);
   if (ret < 0){
     printf("error code %d \n",ret);
     return ;
   }
-  //printf("decodec_id:%d sample_fmt%d\n",ist->dec_ctx->codec_id,ist->dec_ctx->sample_fmt);
+ printf("Dec_ctx time_base:{%d %d} framerate:%d bit_rate:%d\n",ist->dec_ctx->time_base.den,ist->dec_ctx->time_base.num,ist->dec_ctx->framerate,st->codecpar->bit_rate);
+  printf("decodec_id:%d framerate:%d sample_fmt%d\n",ist->dec_ctx->codec_id,ist->dec_ctx->framerate,ist->dec_ctx->sample_fmt);
   if(par->codec_type==AVMEDIA_TYPE_VIDEO){
+
+    printf("22222222222222222222222222222222\n");
 
     //ist->dec_ctx->pkt_timebase=st->time_base;
     //ist->dec_ctx->time_base=st->time_base;
     ist->dec_ctx->framerate=av_guess_frame_rate(ic,st,NULL);
-    //ist->dec_ctx->time_base.den=24000;
-    //ist->dec_ctx->time_base.num=1001;
+    //ist->dec_ctx->time_base.den=24;//ist->dec_ctx->framerate;
+    //ist->dec_ctx->time_base.num=1;
 
 
   }else{
@@ -379,6 +370,7 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
     //ist->dec_ctx->time_base=st->time_base;
     // ist->dec_ctx->framerate=av_guess_frame_rate(ic,st,NULL);
   }
+ printf("Dec_ctx time_base:{%d %d} framerate:%d bit_rate:%d\n",ist->dec_ctx->time_base.den,ist->dec_ctx->time_base.num,ist->dec_ctx->framerate,st->codecpar->bit_rate);
 
 
 
@@ -413,14 +405,14 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
   //printf("AVdecodecctx time_base:{%d %d} \n",ist->dec_ctx->time_base.den,ist->dec_ctx->time_base.num);
   if (par->codec_type== AVMEDIA_TYPE_VIDEO||par->codec_type== AVMEDIA_TYPE_AUDIO){
 
-    ist->dec_ctx->thread_count=20;
+    ist->dec_ctx->thread_count=16;
     //av_log(ist->dec_ctx, AV_LOG_INFO, "codec capabilities:%d",ist->dec_ctx->codec->capabilities);
     ist->dec_ctx->thread_type=FF_THREAD_FRAME;
     //if(!av_dict_get(ist->decoder_opts,"threads",NULL,0))
-    av_dict_set(&ist->decoder_opts,"threads","20",0);
+    av_dict_set(&ist->decoder_opts,"threads","16",0);
   }
 
-  if(par->codec_type==AVMEDIA_TYPE_VIDEO){
+  if(par->codec_type==AVMEDIA_TYPE_VIDEO&&hw){
 
     ist->dec_ctx->pix_fmt=AV_PIX_FMT_CUDA;
     //ist->dec_ctx->sw_pix_fmt=AV_PIX_FMT_NV12;
@@ -448,7 +440,7 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
 
 
 
-  // printf("1 is vs dec_ctx time_base:{%d %d} {%d %d} %d %d %d \n",ic->streams[input_stream_index]->time_base.den,ic->streams[input_stream_index]->time_base.num,input_streams[input_stream_index]->dec_ctx->time_base.den,input_streams[input_stream_index]->dec_ctx->time_base.num,input_streams[input_stream_index],ist,input_stream_index);
+   printf("1 is vs dec_ctx time_base:{%d %d} {%d %d} %d %d %d \n",ic->streams[input_stream_index]->time_base.den,ic->streams[input_stream_index]->time_base.num,input_streams[input_stream_index]->dec_ctx->time_base.den,input_streams[input_stream_index]->dec_ctx->time_base.num,input_streams[input_stream_index],ist,input_stream_index);
 
 
   if ((ret = avcodec_open2(ist->dec_ctx, ist->dec, &ist->decoder_opts)) < 0) {
@@ -460,7 +452,7 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
 
   //printf("@@@@@@@@@@@@@@@@@@@@@@@@@@2 %d \n",(*hw_device_ctx)->buffer);
 
-  //printf("2 is vs dec_ctx time_base:{%d %d} {%d %d} %d %d %d \n",ic->streams[input_stream_index]->time_base.den,ic->streams[input_stream_index]->time_base.num,input_streams[input_stream_index]->dec_ctx->time_base.den,input_streams[input_stream_index]->dec_ctx->time_base.num,input_streams[input_stream_index],ist,input_stream_index);
+  printf("2 is vs dec_ctx time_base:{%d %d} {%d %d} %d %d %d %d\n",ic->streams[input_stream_index]->time_base.den,ic->streams[input_stream_index]->time_base.num,input_streams[input_stream_index]->dec_ctx->time_base.den,input_streams[input_stream_index]->dec_ctx->time_base.num,input_streams[input_stream_index],ist,input_stream_index,input_streams[input_stream_index]->dec_ctx->codec_id);
   //    printf("dec_ctx:%d sample_fmt:%d \n",ist->dec_ctx->frame_size,ist->dec_ctx->sample_fmt);
 
   //
@@ -518,7 +510,9 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
     //st->codecpar->codec_type = codec_type;
     //printf("encodec_id:%d",codec_id);
     //
-    if (codec_type== AVMEDIA_TYPE_VIDEO&&hw){
+    if (codec_type== AVMEDIA_TYPE_VIDEO){
+
+      if(hw){
 
       printf("codec_id:%d hevc:%d h264:%d \n",codec_id,AV_CODEC_ID_HEVC,AV_CODEC_ID_H264);
       switch(codec_id){
@@ -538,6 +532,21 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
           ost->enc = avcodec_find_encoder(codec_id);
 
       }
+      }else{
+      printf(" 2 codec_id:%d hevc:%d h264:%d \n",codec_id,AV_CODEC_ID_HEVC,AV_CODEC_ID_H264);
+      switch(codec_id){
+        case AV_CODEC_ID_H264:
+ //
+          ost->enc = avcodec_find_encoder_by_name("libx264");
+          break;
+
+        default:
+          ost->enc = avcodec_find_encoder(codec_id);
+
+      }
+
+      }
+
 
 
       // ost->enc = avcodec_find_encoder_by_name("hevc_nvenc");
@@ -545,7 +554,6 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
       //av_log(ost->enc_ctx, AV_LOG_INFO, "codec capabilities:%d",ost->enc_ctx->codec->capabilities);
       //ost->enc_ctx->active_thread_type=FF_THREAD_SLICE;
     }else if (codec_type== AVMEDIA_TYPE_AUDIO){
-
       switch(codec_id){
         case AV_CODEC_ID_AAC:
 
@@ -571,6 +579,9 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
       return NULL; 
     }
 
+
+
+
     ost->enc_ctx = avcodec_alloc_context3(ost->enc);
 
 
@@ -590,16 +601,16 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
     //printf("sample_fmt:%d par sample_fmt:%d\n",ost->enc_ctx->sample_fmt,par->format);
     if (codec_type== AVMEDIA_TYPE_VIDEO||codec_type== AVMEDIA_TYPE_AUDIO){
       //    ost->enc = avcodec_find_encoder_by_name("h264_nvenc");
-      ost->enc_ctx->thread_count=20;
+      ost->enc_ctx->thread_count=16;
 
       //线程数可以设置成core数的两倍,提升线程并发度才能保证高质量的音频转换速度，降低音频编码延迟
       //ost->enc_ctx->
       //av_log(ost->enc_ctx, AV_LOG_INFO, "codec capabilities:%d",ost->enc_ctx->codec->capabilities);
       ost->enc_ctx->thread_type=FF_THREAD_FRAME;
       //if(!av_dict_get(ost->encoder_opts,"threads",NULL,0))
-      av_dict_set(&(ost->encoder_opts),"threads","20",0);
+      av_dict_set(&(ost->encoder_opts),"threads","16",0);
     }
-    //printf("**********************************88 %d \n",ost);
+    printf("**********************************88 %d \n",ost->enc_ctx);
 
     return ost;
   }
@@ -638,9 +649,9 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
       int detect_change = 0;
       //if(frame){
       double time_ms = pts * av_q2d(time_base) * 1000;
-
-      printf("subtitle time: %f \n",time_ms);
-      //double time_ms=26000;
+ //double time_ms=27000;
+      //printf("subtitle time: %f \n",time_ms);
+     
       //printf("*************889 %d %d %f %f %d %"PRId64"  \n",time_base.num,time_base.den,av_q2d(time_base),time_ms,ass->track->n_events,pts);
       if(ass&&ass->renderer&&ass->track) {
         //printf("*************8892 %d \n",ass->renderer);
@@ -3031,7 +3042,7 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
   /*只使用音频滤镜对不同音频格式进行转换,与不带only的音频滤镜不同的地方就是不预先根据frame_size的大小,对frame进行裁剪,而是通过buffersink设置frame_size自动处理。
    *
    */
-  static void  filter_audio_codec_thread_func(HandleAudioThreadArg *arg){
+void  filter_audio_codec_thread_func(HandleAudioThreadArg *arg){
 
     int ret=0;
     AVThreadMessageQueue **audio_pkt_queue=NULL;
@@ -5018,7 +5029,12 @@ end:
     */ 
     handle_video_codec=simple_video_codec_func;
     handle_interleaved_write_frame=interleaved_write_frame_thread_func;
-    handle_video_complex_filter=all_subtitle_logo_native_cuda_video_codec_thread_func;
+    if(if_hw){
+      handle_video_complex_filter=all_subtitle_logo_native_cuda_video_codec_thread_func;
+    }else{
+      handle_video_complex_filter=all_subtitle_logo_native_video_codec_thread_func;
+
+    }
     //handle_video_complex_filter=only_dec_enc_native_cuda_video_codec_func; 
     //handle_audio_complex_filter=auto_audio_cuda_codec_func;
     handle_audio_complex_filter=filter_audio_cuda_codec_func;
@@ -5375,14 +5391,15 @@ end:
 
 
           if(in_codecpar->codec_type==AVMEDIA_TYPE_VIDEO){
-            enc_ctx->hw_device_ctx=av_buffer_ref(input_streams[nb_input_streams-1]->dec_ctx->hw_device_ctx);
-            //需要重新设置hw_frames_ctx否则无法修改hw_frames_ctx的sw_format
-            //(*enc_ctx)->hw_frames_ctx=av_buffer_ref(frame->hw_frames_ctx);
-            //if(0){
-            if ( set_hwframe_ctx(enc_ctx, enc_ctx->hw_device_ctx) < 0) {
-              av_log(NULL,AV_LOG_ERROR, "Failed to set hwframe context.\n");
-            } 
-
+            if(if_hw){
+              enc_ctx->hw_device_ctx=av_buffer_ref(input_streams[nb_input_streams-1]->dec_ctx->hw_device_ctx);
+              //需要重新设置hw_frames_ctx否则无法修改hw_frames_ctx的sw_format
+              //(*enc_ctx)->hw_frames_ctx=av_buffer_ref(frame->hw_frames_ctx);
+              //if(0){
+              if ( set_hwframe_ctx(enc_ctx, enc_ctx->hw_device_ctx) < 0) {
+                av_log(NULL,AV_LOG_ERROR, "Failed to set hwframe context.\n");
+              } 
+            }
             //((AVHWFramesContext *)((*enc_ctx)->hw_frames_ctx->data))->sw_format=AV_PIX_FMT_YUV420P;
 
             //av_dict_set(&output_stream->encoder_opts,"preset","p1",0);
@@ -5390,10 +5407,10 @@ end:
 
               av_dict_set(&output_stream->encoder_opts,"preset",task_handle_process_info->encodec_para->v_preset,0);
               //av_dict_set(&output_stream->encoder_opts,"tune","ull",0)};
-          };
-          //nvenc的preset不宜过低，过低也将出现视频卡顿
+            };
+            //nvenc的preset不宜过低，过低也将出现视频卡顿
 
-          // }
+            // }
         }
 
         if(1){ 
