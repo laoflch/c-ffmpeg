@@ -3,3 +3,4 @@
 build
 *.mkv
 *.ass
+./video
