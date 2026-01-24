@@ -164,6 +164,14 @@ TaskHandleProcessInfo *task_handle_process_info_alloc(){
     //info->control=av_mallocz(sizeof(*TaskHandleProcessControl));
     info->control=tc;
     info->encodec_para=ep;
+    info->encodec_para->vq_min=0;
+    info->encodec_para->vq_max=0;
+    info->encodec_para->aq_min=0;
+    info->encodec_para->aq_max=0;
+    info->encodec_para->v_gop_size=0;
+    info->encodec_para->v_max_b_frames=0;
+
+
     info->push_rtsp_para=prp;
     info->control->task_cancel=false;
     info->control->seek_time=0;

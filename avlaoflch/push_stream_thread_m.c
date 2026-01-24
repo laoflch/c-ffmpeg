@@ -97,9 +97,10 @@
     info->encodec_para->v_gop_size=120;
     info->encodec_para->v_max_b_frames=5;
 
-    info->encodec_para->aq_min=0;
-    info->encodec_para->aq_max=0;
+    //info->encodec_para->aq_min=0;
+    //info->encodec_para->aq_max=0;
 
+ av_log(NULL,AV_LOG_DEBUG,"main set enc_ctx vq_min:%d vq_max:%d\n",info->encodec_para->vq_min,info->encodec_para->vq_max);
 
     //ret=push_video_to_rtsp_subtitle_logo(in_filename,atoi(argv[4]),atoi(argv[5]), subtitle_filename, &logo_frame,rtsp_path,if_hw,true,480,480*6,480*3,info);
     ret=push2rtsp_sub_logo_thread(in_filename,atoi(argv[4]),atoi(argv[5]), atoi(argv[6]),subtitle_filename, &logo_frame,rtsp_path,if_hw,true,480,480*6,480*3,info);

@@ -308,7 +308,8 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
   }else {
     ist->dec = avcodec_find_decoder(par->codec_id);
     
-    
+   //ist->dec =avcodec_find_decoder_by_name("h264");
+
   }
 
   //ist->dec = avcodec_find_decoder_by_name("hevc_cuvid");
@@ -355,7 +356,7 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
   printf("decodec_id:%d framerate:%d sample_fmt%d\n",ist->dec_ctx->codec_id,ist->dec_ctx->framerate,ist->dec_ctx->sample_fmt);
   if(par->codec_type==AVMEDIA_TYPE_VIDEO){
 
-    printf("22222222222222222222222222222222\n");
+    //printf("22222222222222222222222222222222\n");
 
     //ist->dec_ctx->pkt_timebase=st->time_base;
     //ist->dec_ctx->time_base=st->time_base;
@@ -420,6 +421,9 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
     //ist->dec_ctx->thread_count=8;
     //av_log(ist->dec_ctx, AV_LOG_INFO, "codec capabilities:%d",ist->dec_ctx->codec->capabilities);
     //ist->dec_ctx->active_thread_type=FF_THREAD_SLICE;
+  }else if(par->codec_type==AVMEDIA_TYPE_VIDEO){
+      ist->dec_ctx->pix_fmt=AV_PIX_FMT_YUV420P;
+
   }
 
   if(par->codec_type==AVMEDIA_TYPE_SUBTITLE){
@@ -7571,12 +7575,12 @@ fail:
           //info->control->seek_time=1415;
 
 
-          //info->control->seek_time=1000;
+          //info->control->seek_time=10000;
           info->encodec_para->v_gop_size=120;
           info->encodec_para->v_max_b_frames=5;
 
-          info->encodec_para->aq_min=0;
-          info->encodec_para->aq_max=0;
+          info->encodec_para->aq_min=60;
+          info->encodec_para->aq_max=60;
 
           //ret=push_video_to_rtsp_subtitle_logo(in_filename,atoi(argv[4]),atoi(argv[5]), subtitle_filename, &logo_frame,rtsp_path,if_hw,true,480,480*6,480*3,info);
           ret=push2rtsp_sub_logo_cuda_thread(in_filename,atoi(argv[4]),atoi(argv[5]), atoi(argv[6]),subtitle_filename, &logo_frame,rtsp_path,if_hw,true,480,480*6,480*3,info);

@@ -21,7 +21,7 @@ list(APPEND FFMPEG_LIB ${FFMPEG_LIB_PREFIX}/libx265.so.179)
 list(APPEND FFMPEG_LIB /lib/x86_64-linux-gnu/libass.so.9)
 list(APPEND FFMPEG_LIB /lib/x86_64-linux-gnu/libm.so.6)
 
-list(APPEND FFMPEG_LIB_THREAD /lib/x86_64-linux-gnu/libpthread-2.31.so)
+##list(APPEND FFMPEG_LIB_THREAD /lib/x86_64-linux-gnu/libpthread-2.31.so)
 
 
 #aux_source_directory(/workspace/ffmpeg/lib DIR_LIB_FFMPEG)
@@ -62,5 +62,6 @@ file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/complex_filter.h DESTINATION ${CMAKE_BINAR
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/push_stream.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/push_stream_cuda.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/push_stream_cuda_thread.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
+file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/push_stream_thread.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/subtitle.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/drawutils.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
