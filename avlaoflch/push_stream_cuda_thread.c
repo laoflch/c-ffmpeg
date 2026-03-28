@@ -561,10 +561,10 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
       switch(codec_id){
         case AV_CODEC_ID_AAC:
 
-          //ost->enc = avcodec_find_encoder_by_name("aac");
+          ost->enc = avcodec_find_encoder_by_name("aac");
 
 
-          ost->enc = avcodec_find_encoder_by_name("libfdk_aac");
+          //ost->enc = avcodec_find_encoder_by_name("libfdk_aac");
           break;
 
 
@@ -1527,7 +1527,7 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
           s_frame_pts=frame->pts;
 
 
-          //printf("frame_pict_type:%d \n", pkt->flags);
+          printf("frame_pict_type:%d \n", pkt->flags);
 
           //处理视频滤镜 
           //这两个变量在本文里没有用的，只是要传进去。
@@ -5494,7 +5494,7 @@ end:
           for (i = 0; i < nb_input_streams; i++) {
             //  for(i=0;i<1;i++){
             ist = input_streams[i];
-            int64_t pts=av_rescale_q(ist->dts, ist->st->time_base, AV_TIME_BASE_Q);
+            int64_t pts=av_rescale_q(ist->dts-ist->start_dts, ist->st->time_base, AV_TIME_BASE_Q);
             //此处的当前packet的pts时间要选择dts，不然会出现卡帧情况;
             int64_t current_timestap=av_gettime_relative();
             int64_t now = current_timestap-ist->start;
