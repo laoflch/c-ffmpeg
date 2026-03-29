@@ -177,6 +177,7 @@ TaskHandleProcessInfo *task_handle_process_info_alloc(){
     info->control->seek_time=0;
     info->control->task_pause=false;
     info->control->current_seek_pos_time=0;
+    info->control->subtitle_time_offset=0;
 
 
     

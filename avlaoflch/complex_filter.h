@@ -399,6 +399,7 @@ typedef struct OutputStream {
 
     int64_t current_dts;
     int64_t min_pts_dts;
+    int64_t start_frame_pts;
 } OutputStream;
 
 typedef struct Fade2Context {

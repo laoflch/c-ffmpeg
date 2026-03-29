@@ -506,6 +506,7 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
     ost->current_dts=-1;
 
     ost->min_pts_dts=0;
+    ost->start_frame_pts=0;
 
     //if(codec_type== AVMEDIA_TYPE_AUDIO&&if_audio_fifo){
     //ost->audio_fifo=av_mallocz(sizeof(AVAudioFifo *));
@@ -1412,6 +1413,7 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
   int all_subtitle_logo_native_cuda_video_codec_thread_func(HandleVideoThreadArg *arg ){
     int ret=0;
     int64_t s_frame_pts;//,s_pkt_duration;
+    int out_stream_index;
 
     AVThreadMessageQueue **video_pkt_queue=NULL;
 
@@ -1487,6 +1489,7 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
 
 
 
+
         //printf("#################################34 %"PRId64"\n",pkt->dts);
         //printf("#################################34-v1 %d  \n",dec_ctx);
 
@@ -1499,10 +1502,10 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
           fprintf(stderr, "Error sending a packet for decoding %d \n",ret);
           return 1;
         } 
-
+        out_stream_index=stream_mapping[pkt->stream_index];
         while (ret >= 0) {
           ret = avcodec_receive_frame(dec_ctx, frame);
-          //printf("dec_frame_video:pkt_pts:%"PRId64" pkt_dts:%"PRId64" duration:%d base_time:{%d %d} frame_pts:%"PRId64"  pic_type:%f frame_rate:%d \n",pkt->pts,pkt->dts,pkt->duration,input_streams[0]->st->time_base.num,input_streams[0]->st->time_base.den,frame->pts,av_q2d(dec_ctx->framerate));
+          printf("dec_frame_video:pkt_pts:%"PRId64" pkt_dts:%"PRId64" duration:%d base_time:{%d %d} frame_pts:%"PRId64"  pic_type:%f frame_rate:%d \n",pkt->pts,pkt->dts,pkt->duration,input_streams[0]->st->time_base.num,input_streams[0]->st->time_base.den,frame->pts,av_q2d(dec_ctx->framerate),filter_graph_des->subtitle_time_offset);
           if (ret == AVERROR(EAGAIN)) {
 
             av_frame_unref(frame);
@@ -1730,19 +1733,20 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
             //处理text字幕
             //if (filter_graph_des->subtitle_path!=NULL&&strcmp(filter_graph_des->subtitle_path,"")>0&&filter_graph_des->ass!=NULL){
             if (filter_graph_des->ass!=NULL){
-              //printf("subtite frame pts:%s %s \n", av_ts2str(s_frame_pts),av_ts2str(av_rescale_q(filter_graph_des->subtitle_time_offset*1000,AV_TIME_BASE_Q,dec_ctx->time_base)));
+             printf("subtite frame pts:%s %s \n", av_ts2str(s_frame_pts),av_ts2str(av_rescale_q(filter_graph_des->subtitle_time_offset*1000,AV_TIME_BASE_Q,dec_ctx->time_base)));
               bool if_empty_subtitle=*(filter_graph_des->subtitle_frame)==*(filter_graph_des->subtitle_empty_frame)?true:false;
-              if(filter_graph_des->subtitle_time_offset>0){ 
+              if(filter_graph_des->subtitle_time_offset >0){ 
                 frame->pts=s_frame_pts+av_rescale_q(filter_graph_des->subtitle_time_offset*1000,AV_TIME_BASE_Q,dec_ctx->time_base);//-av_rescale_q(input_streams[stream_mapping[pkt->stream_index]]->seek_offset*AV_TIME_BASE,AV_TIME_BASE_Q,dec_ctx->time_base);
               }else if (filter_graph_des->subtitle_time_offset<0){
                 frame->pts=s_frame_pts-av_rescale_q(-filter_graph_des->subtitle_time_offset*1000,AV_TIME_BASE_Q,dec_ctx->time_base);//-av_rescale_q(input_streams[stream_mapping[pkt->stream_index]]->seek_offset*AV_TIME_BASE,AV_TIME_BASE_Q,dec_ctx->time_base);
-
               }else {
                 frame->pts=s_frame_pts;//-av_rescale_q(input_streams[stream_mapping[pkt->stream_index]]->seek_offset*AV_TIME_BASE,AV_TIME_BASE_Q,dec_ctx->time_base);
 
               }
 
-              handle_subtitle2image(filter_graph_des->subtitle_frame,frame->pts,filter_graph_des->ass, dec_ctx->time_base,&if_empty_subtitle);
+              handle_subtitle2image(filter_graph_des->subtitle_frame,frame->pts-output_streams[out_stream_index]->start_frame_pts ,filter_graph_des->ass, dec_ctx->time_base,&if_empty_subtitle);
+              //handle_subtitle2image(filter_graph_des->subtitle_frame,frame->pts ,filter_graph_des->ass, dec_ctx->time_base,&if_empty_subtitle);
+
               frame->pts=s_frame_pts;
 
 
@@ -1816,7 +1820,7 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
             }
             //printf("&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&3 \n");
             av_frame_unref(frame);
-            printf("a add %d %d \n",(*(filter_graph_des->subtitle_frame)),filter_graph_des->subtitle_frame);
+            //printf("a add %d %d \n",(*(filter_graph_des->subtitle_frame)),filter_graph_des->subtitle_frame);
             //free(subtitle_buffersrc_par);
 
             while(1){
@@ -1836,12 +1840,20 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
                 //return ret;
               }
 
-              printf("a2 add %d %d \n",(*(filter_graph_des->subtitle_frame)),filter_graph_des->subtitle_frame);
+              //printf("a2 add %d %d \n",(*(filter_graph_des->subtitle_frame)),filter_graph_des->subtitle_frame);
               break; 
             }
             //break;
           }
           int ret_enc;
+
+          if(output_streams[out_stream_index]->start_frame_pts==0){
+              output_streams[out_stream_index]->start_frame_pts=frame->pts;
+          }  
+          frame->pts=frame->pts-output_streams[out_stream_index]->start_frame_pts;
+
+
+av_log(NULL,AV_LOG_DEBUG, "encodec packet pts:%"PRId64" dts:%"PRId64" f_pts:%"PRId64" duration:%"PRId64" space:%d \n",out_pkt->pts,out_pkt->dts,frame->pts,out_pkt->duration);
 
           //printf("&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&4 %d \n",ret_enc);
           ret_enc = avcodec_send_frame(*enc_ctx, frame);
@@ -1874,18 +1886,10 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
             av_log(NULL,AV_LOG_DEBUG, "encodec packet pts:%"PRId64" dts:%"PRId64" f_pts:%"PRId64" duration:%"PRId64" space:%d \n",out_pkt->pts,out_pkt->dts,frame->pts,out_pkt->duration);
             //printf("&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&2 \n");
             if (out_pkt->data!=NULL) {
-
               //在调整帧率的时候需求调整这个值enc->framerate/dec->framerate，
-
-
               /**
-               *
                *在使用hevc_nvenc编码时，直接使用encodec后out_pkt的pts和dts,省去处理b帧和I帧及顺序问题,不会出现视频卡顿问题.
-               *
-               *
                */ 
-
-
               //处理encodec后的packet的dts是负数，且远小于pts的情况，如：pts为正数，而dts是-3003的情况
               if(out_pkt->dts<0){
 
@@ -1908,9 +1912,7 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
                 out_pkt->dts=output_streams[stream_mapping[pkt->stream_index]]->current_dts+1;
 
               }
-
               output_streams[stream_mapping[pkt->stream_index]]->current_dts=out_pkt->dts;
-
 
               //printf("dec_frame2:pts:%"PRId64" dts:%"PRId64" duration %d base_time:{%d %d} delay:%f  mod: %d\n",out_pkt->pts,out_pkt->dts, out_pkt->duration,input_streams[0]->st->time_base.num,input_streams[0]->st->time_base.den,out_pkt->dts%8);
 
@@ -3236,6 +3238,12 @@ void  filter_audio_codec_thread_func(HandleAudioThreadArg *arg){
                 break;
               }
 
+
+          if(output_streams[stream_mapping[pkt->stream_index]]->start_frame_pts==0){
+              output_streams[stream_mapping[pkt->stream_index]]->start_frame_pts=frame->pts;
+          }  
+          frame->pts=frame->pts-output_streams[stream_mapping[pkt->stream_index]]->start_frame_pts;
+
               //s_pts-=enc_frame_size;
               //s_pts+=s_duation;
               //printf("s_pts :%"PRId64" frames_pts :%"PRId64"\n" ,s_pts,frame->pts);
@@ -4522,7 +4530,9 @@ int push2rtsp_sub_logo_cuda_2(const char *video_file_path, const int video_index
 
       }else{
         //pkt->dts=pkt->dts-(input_streams[stream_mapping[pkt->stream_index]]->start_pts+av_rescale_q(task_handle_process_info->control->seek_time*AV_TIME_BASE,AV_TIME_BASE_Q,input_streams[stream_mapping[pkt->stream_index]]->st->time_base));
-        //pkt->dts=pkt->dts-input_streams[stream_mapping[pkt->stream_index]]->start_pts;
+        //pkt->dts=pkt->dts-input_streams[stream_mapping[pkt->stream_index]]->start_dts;
+        //pkt->pts=pkt->pts-input_streams[stream_mapping[pkt->stream_index]]->start_pts;
+
       }
 
 
@@ -4947,6 +4957,13 @@ end:
     //filter_graph_des->sub_type=sub_type;
     filter_graph_des->subtitle_stream_index=subtitle_index;
 
+ if(filter_graph_des->subtitle_time_offset!=task_handle_process_info->control->subtitle_time_offset){
+              filter_graph_des->subtitle_time_offset=task_handle_process_info->control->subtitle_time_offset;
+            }
+
+            if(filter_graph_des->subtitle_charenc!=task_handle_process_info->control->subtitle_charenc){
+              filter_graph_des->subtitle_charenc=task_handle_process_info->control->subtitle_charenc;
+            }
 
     AVThreadMessageQueue **video_pkt_queue=av_mallocz(sizeof( AVThreadMessageQueue **));
     AVThreadMessageQueue **audio_pkt_queue=av_mallocz(sizeof( AVThreadMessageQueue **));
@@ -5549,7 +5566,7 @@ end:
           /*从输入流读取帧，保存到pkt
            * */
           ret = av_read_frame(ifmt_ctx, pkt); 
-          //printf("&&&&&&&&&&&3  %"PRId64" %"PRId64"  %"PRId64" %d \n",pkt->pts,pkt->dts,0,pkt->stream_index);
+          //printf("&&&&&&&&&&&3  %"PRId64" %"PRId64"  %"PRId64" %d \n",pkt->pts,pkt->dts,0,filter_graph_des->subtitle_time_offset);
           if (ret == AVERROR(EAGAIN)) {
 
 
@@ -5625,7 +5642,9 @@ end:
               if (pkt->data!=NULL) {
 
 
-                av_packet_rescale_ts(pkt,input_streams[stream_mapping[pkt->stream_index]]->st->time_base,output_streams[stream_mapping[pkt->stream_index]]->enc_ctx->time_base);
+//                av_packet_rescale_ts(pkt,input_streams[stream_mapping[pkt->stream_index]]->st->time_base,output_streams[stream_mapping[pkt->stream_index]]->enc_ctx->time_base);
+av_packet_rescale_ts(pkt,input_streams[pkt->stream_index]->st->time_base,input_streams[stream_mapping[pkt->stream_index]]->dec_ctx->time_base);
+
 
               }
               //printf("&&&&&&&&&&& vid:%d \n",vid);
@@ -6934,7 +6953,8 @@ end:
 
               continue;
             }
-            if(filter_graph_des->subtitle_time_offset!=task_handle_process_info->control->subtitle_time_offset){
+
+                       if(filter_graph_des->subtitle_time_offset!=task_handle_process_info->control->subtitle_time_offset){
               filter_graph_des->subtitle_time_offset=task_handle_process_info->control->subtitle_time_offset;
             }
 
@@ -7569,7 +7589,7 @@ fail:
           //
           //info->audio_channels=6;
           //info->control=av_mallocz(sizeof(TaskHandleProcessControl));
-          //info->control->subtitle_time_offset=-10000;
+          info->control->subtitle_time_offset=147000;
           info->control->subtitle_charenc="UTF-8";
           printf("##################1 %s \n",subtitle_filename);
           //info->control->seek_time=1415;
