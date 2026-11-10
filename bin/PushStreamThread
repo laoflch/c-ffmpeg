@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# PushStreamThread 运行包装：仅为当前进程补充 FFmpeg 动态库路径，
+# 避免把 /workspace/ffmpeg/lib 污染到全局 LD_LIBRARY_PATH。
+set -e
+
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+export LD_LIBRARY_PATH="/workspace/ffmpeg/lib:/workspace/ffmpeg/ffmpeg_docker/FFmpeg:${here}/../build/avlaoflch${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+exec "${here}/../build/avlaoflch/PushStreamThread" "$@"
