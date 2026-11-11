@@ -22,6 +22,8 @@ c-ffmpeg 是基于 FFmpeg 封装的流处理函数库，用于给 Go、Java 等�
 | `avlaoflch/push_stream_main.c` | `PushStream` 统一入口，`-c/--cuda` 切换硬件加速 |
 | `avlaoflch/push_stream_server.c` | `PushStreamServer` 入口：基于 Mongoose 的 REST 推流服务 |
 | `avlaoflch/third_party/mongoose/` | 内置 Mongoose 7.23 单文件源码（HTTP 服务） |
+| `docker/push/` | 一次性推流容器：`PushStream` + Dockerfile/入口/启动脚本 |
+| `docker/server/` | REST 推流服务容器：`PushStreamServer` + Dockerfile/入口/启动脚本 |
 
 ## 编译和安装
 
@@ -113,15 +115,44 @@ PushStreamCudaThread  <input> <subtitle> <rtsp_url> <video_index> <audio_index> 
 
 ## 容器化运行
 
-一次性推流任务可以直接跑在容器里，任务结束容器自动销毁（`docker run --rm`）。
+镜像分为两个，各自独立，互不影响：
+
+| 镜像                          | 内容                                  | Dockerfile         | 构建                      |
+| ----------------------------- | ------------------------------------- | ------------------ | ------------------------- |
+| `c-ffmpeg:latest`             | 一次性推流容器（`PushStream`）        | `docker/push/`     | `./docker/build.sh push`  |
+| `c-ffmpeg-server:latest`      | REST 推流服务容器（`PushStreamServer`） | `docker/server/`   | `./docker/build.sh server` |
+
+两个镜像共用 `docker/build.sh` 收集依赖，仅可执行文件与 Dockerfile 不同。
+
+### 一次性推流容器
+
+任务结束容器自动销毁（`docker run --rm`）。
 
 ```shell
 # 构建镜像（需先编译出 build/avlaoflch/PushStream）
-./docker/build.sh
+./docker/build.sh push
 
 # 启动一次推流任务：容器退出即销毁
-./docker/run.sh -c /path/movie.mkv /path/movie.ass rtsp://127.0.0.1:5544/live/test 0 1 -1
+./docker/push/run.sh -c /path/movie.mkv /path/movie.ass rtsp://127.0.0.1:5544/live/test 0 1 -1
 ```
+
+### REST 推流服务容器
+
+服务容器常驻后台，推流任务在服务进程内的线程中执行，通过 REST 接口创建、查询、取消。
+
+```shell
+# 构建镜像（需先编译出 build/avlaoflch/PushStreamServer）
+./docker/build.sh server
+
+# 启动常驻服务：默认容器名 c-ffmpeg-server，端口 8099
+./docker/server/run.sh
+
+# 之后按上面的 REST 接口调用 localhost:8099
+docker logs -f c-ffmpeg-server          # 查看服务日志
+docker stop c-ffmpeg-server             # 停止服务
+```
+
+`docker/server/run.sh` 会把媒体目录（`MEDIA_ROOTS`，默认 `/media`、`/workspace`）按原绝对路径只读挂进容器，因此创建任务时的 `input`/`subtitle`/`logo` 路径在容器内必须真实存在。
 
 镜像约定：
 
