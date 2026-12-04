@@ -4127,6 +4127,54 @@ av_cold int init_ass(AssContext *ass)
     /* Initialize fonts */
     ass_set_fonts(ass->renderer, NULL, "sans-serif", ASS_FONTPROVIDER_AUTODETECT, NULL, 1);
 
+    /* 外挂 .ass 走 S3 直链（http/https）时没有本地文件：
+     * libass 的 ass_read_file 只认本地路径，这里先把整份字幕读进内存再 ass_read_memory。 */
+    if (!strncmp(ass->filename, "http://", 7) || !strncmp(ass->filename, "https://", 8)) {
+        AVFormatContext *sfmt = NULL;
+        AVPacket *spkt = av_packet_alloc();
+        char *buf = NULL;
+        size_t len = 0, cap = 0;
+        int sid = -1;
+        if (!spkt || avformat_open_input(&sfmt, ass->filename, NULL, NULL) < 0 ||
+            avformat_find_stream_info(sfmt, NULL) < 0) {
+            if (sfmt) avformat_close_input(&sfmt);
+            av_packet_free(&spkt);
+            av_log(ass, AV_LOG_ERROR, "Could not open subtitle url '%s'\n", ass->filename);
+            return AVERROR(EINVAL);
+        }
+        sid = av_find_best_stream(sfmt, AVMEDIA_TYPE_SUBTITLE, -1, -1, NULL, 0);
+        if (sid >= 0) {
+            while (av_read_frame(sfmt, spkt) >= 0) {
+                if (spkt->stream_index == sid && spkt->size > 0) {
+                    if (len + (size_t)spkt->size + 1 > cap) {
+                        cap = (len + (size_t)spkt->size + 1) * 2;
+                        char *nb = av_realloc(buf, cap);
+                        if (!nb) break;
+                        buf = nb;
+                    }
+                    memcpy(buf + len, spkt->data, spkt->size);
+                    len += (size_t)spkt->size;
+                }
+                av_packet_unref(spkt);
+            }
+        }
+        av_packet_free(&spkt);
+        avformat_close_input(&sfmt);
+        if (!buf || len == 0) {
+            av_freep(&buf);
+            av_log(ass, AV_LOG_ERROR, "Subtitle url is empty '%s'\n", ass->filename);
+            return AVERROR(EINVAL);
+        }
+        buf[len] = '\0';
+        ass->track = ass_read_memory(ass->library, buf, len, ass->charenc);
+        av_freep(&buf);
+        if (!ass->track) {
+            av_log(ass, AV_LOG_ERROR, "Could not create a libass track from url '%s'\n", ass->filename);
+            return AVERROR(EINVAL);
+        }
+        return 0;
+    }
+
  ass->track = ass_read_file(ass->library, ass->filename, NULL);
  
 //printf("set fonts:%d \n",ass->renderer);
