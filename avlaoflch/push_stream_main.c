@@ -19,6 +19,7 @@
 
 #include "complex_filter.h"
 #include "push_stream_thread.h"
+#include "version.h"
 
 #define DEFAULT_LOGO_PATH "/workspace/ffmpeg/FFmpeg/doc/examples/laoflch-mc-log.png"
 
@@ -27,11 +28,12 @@ static void print_usage(int level, const char *prog)
     av_log(NULL, level,
             "usage: %s [-c|--cuda] input subtitle rtsp video_index audio_index subtitle_index [logo.png]\n"
             "\n"
+            "PushStream V%s\n"
             "默认使用 CPU 软解软编；加 -c/--cuda 使用 NVIDIA 硬件加速"
             "（hevc_cuvid/h264_cuvid 硬解 + hevc_nvenc/h264_nvenc 硬编）。\n"
             "\n"
             "参数说明:\n"
-            "  input           输入媒体文件路径（如 .mkv/.mp4）\n"
+            "  input           输入媒体来源：本地文件路径（.mkv/.mp4），或 http(s)/rtsp/rtmp/udp 等流式地址\n"
             "  subtitle        外挂字幕文件路径（.ass/.srt），传 \"\" 表示不加载外挂字幕\n"
             "  rtsp            RTSP 推流地址，如 rtsp://127.0.0.1:5544/live/test\n"
             "  video_index     视频流索引（ffprobe 输出的 index）\n"
@@ -42,7 +44,7 @@ static void print_usage(int level, const char *prog)
             "选项:\n"
             "  -c, --cuda      启用 CUDA 硬件加速\n"
             "  -h, --help      显示本帮助并退出\n",
-            prog, DEFAULT_LOGO_PATH);
+            prog, AVLAOFLCH_VERSION, DEFAULT_LOGO_PATH);
 }
 
 int main(int argc, char **argv)

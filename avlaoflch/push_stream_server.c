@@ -13,7 +13,8 @@
  *   DELETE /api/v1/tasks/{id}          取消任务
  *
  * 创建任务的 JSON 字段（input/rtsp 必填）:
- *   input            输入媒体路径
+ *   input            输入媒体来源：本地路径，或 http(s)/rtsp/rtmp/udp 等流式地址
+ *                    （一律流式读、流式推；s3:// 与其他需要本地中转的协议不支持）
  *   rtsp             推流地址
  *   subtitle         外挂字幕路径，可省略
  *   logo             Logo 图片路径，省略时使用内置默认 logo
@@ -44,6 +45,8 @@
 #include "complex_filter.h"
 #include "mongoose.h"
 #include "push_stream_thread.h"
+#include "s3_fetch.h"
+#include "version.h"
 
 #define DEFAULT_LOGO_PATH "/workspace/ffmpeg/FFmpeg/doc/examples/laoflch-mc-log.png"
 #define DEFAULT_PORT 8099
@@ -94,6 +97,11 @@ static push_task *g_tasks = NULL;
 static int g_task_count = 0;
 static int g_next_id = 1;
 static time_t g_started_at;
+
+/* S3 配置：来自命令行，任务线程只读 */
+static S3Config g_s3 = {
+    .region = "us-east-1",
+};
 
 /* ---------------- 字符串缓冲，用于拼 JSON ---------------- */
 
@@ -175,6 +183,53 @@ static const char *state_name(int state)
     }
 }
 
+/* ---------------- 输入来源判定 -------------
+ *
+ * 只接受两类 input：本地文件路径，或 libavformat 能直接流式读取的协议地址。
+ * 服务端一律流式读、流式推，绝不做"下载到本地临时文件再推流"的中转，
+ * 因此 s3:// 以及 file/concat/subfile/pipe/crypto 这类本地或拼装协议被显式排除。
+ */
+
+static bool input_is_stream_url(const char *s)
+{
+    static const char *const schemes[] = {
+        "http://",  "https://",
+        "rtsp://",  "rtsps://",
+        "rtmp://",  "rtmps://", "rtmpt://", "rtmpts://",
+        "udp://",   "rtp://",   "srtp://",
+        "hls://",   "tcp://",   "tls://",
+        "mmsh://",  "mmst://",  "ftp://",
+    };
+    size_t i;
+
+    if (!s || !*s)
+        return false;
+    for (i = 0; i < sizeof(schemes) / sizeof(schemes[0]); i++)
+        if (!strncmp(s, schemes[i], strlen(schemes[i])))
+            return true;
+    return false;
+}
+
+/* 返回 NULL 表示放行；否则返回 400 的错误文案 */
+static const char *validate_input(const char *input)
+{
+    if (input_is_stream_url(input))
+        return NULL;                       /* 流式源：交给 libavformat，无本地校验 */
+
+    if (!strncmp(input, "s3://", 5))
+        return "s3:// 输入不支持：本服务只做流式读流式推，不下载到本地中转，"
+               "请换成 http(s) 预签名地址";
+
+    if (strstr(input, "://"))
+        return "不支持的输入协议：仅接受 http/https/rtsp/rtmp/udp/rtp/mmsh/ftp 等流式地址，"
+               "或本地文件路径";
+
+    if (access(input, R_OK) != 0)
+        return "input file is not readable";
+
+    return NULL;
+}
+
 /* ---------------- mongoose 日志转接 av_log ---------------- */
 
 static char g_mg_log[1024];
@@ -224,24 +279,53 @@ static void *push_task_thread(void *arg)
     AVFrame *logo_frame = NULL;
     AVRational logo_tb = {0};
     AVRational logo_fr = {0};
+    char sub_local[256] = {0}, logo_local[256] = {0};
+    char task_err[256] = {0};
+    const char *sub_path = t->subtitle;
+    const char *logo_path = t->logo;
     int ret = 0;
     int state;
 
     av_log(NULL, AV_LOG_INFO, "task %d start: input=%s rtsp=%s cuda=%d\n",
            t->id, t->input, t->rtsp, t->cuda);
 
-    logo_frame = get_frame_from_jpeg_or_png_file2(t->logo, &logo_tb, &logo_fr);
-    if (!logo_frame) {
-        ret = AVERROR_INVALIDDATA;
+    /* subtitle/logo 支持 s3://bucket/key 与 http(s) 直链，先落到本地临时文件 */
+    int fetch_rc = s3_fetch_to_temp(&g_s3, t->subtitle, ".ass",
+                                    sub_local, sizeof(sub_local),
+                                    task_err, sizeof(task_err));
+    if (fetch_rc >= 0)
+        fetch_rc = s3_fetch_to_temp(&g_s3, t->logo, ".png",
+                                    logo_local, sizeof(logo_local),
+                                    task_err, sizeof(task_err));
+
+    if (fetch_rc < 0) {
+        ret = AVERROR_EXTERNAL;
     } else {
-        ret = push2rtsp_sub_logo_thread(t->input, t->video_index, t->audio_index,
-                                        t->subtitle_index, t->subtitle, &logo_frame,
-                                        t->rtsp, t->cuda, t->fade,
-                                        t->duration_frames, t->interval_frames,
-                                        t->present_frames, t->info);
-        if (logo_frame)
-            av_frame_free(&logo_frame);
+        if (sub_local[0])
+            sub_path = sub_local;
+        if (logo_local[0])
+            logo_path = logo_local;
+
+        logo_frame = get_frame_from_jpeg_or_png_file2(logo_path, &logo_tb, &logo_fr);
+        if (!logo_frame) {
+            ret = AVERROR_INVALIDDATA;
+            snprintf(task_err, sizeof(task_err), "无法加载 Logo: %s", logo_path);
+        } else {
+            ret = push2rtsp_sub_logo_thread(t->input, t->video_index, t->audio_index,
+                                            t->subtitle_index, sub_path, &logo_frame,
+                                            t->rtsp, t->cuda, t->fade,
+                                            t->duration_frames, t->interval_frames,
+                                            t->present_frames, t->info);
+            if (logo_frame)
+                av_frame_free(&logo_frame);
+        }
     }
+
+    /* 管线已退出，远程资源的临时文件不再需要 */
+    if (sub_local[0])
+        unlink(sub_local);
+    if (logo_local[0])
+        unlink(logo_local);
 
     pthread_mutex_lock(&g_lock);
     if (t->info) {
@@ -257,8 +341,16 @@ static void *push_task_thread(void *arg)
         t->state = TASK_CANCELED;
     else
         t->state = (ret == 0) ? TASK_FINISHED : TASK_FAILED;
-    if (ret != 0 && t->error[0] == '\0')
-        snprintf(t->error, sizeof(t->error), "push pipeline failed, ret=%d", ret);
+    if (ret != 0) {
+        if (task_err[0]) {
+            snprintf(t->error, sizeof(t->error), "%s", task_err);
+        } else if (t->error[0] == '\0') {
+            char err_buf[128] = {0};
+            av_strerror(ret, err_buf, sizeof(err_buf));
+            snprintf(t->error, sizeof(t->error), "push pipeline failed: %s (ret=%d)",
+                     err_buf[0] ? err_buf : "unknown", ret);
+        }
+    }
     state = t->state;
     pthread_mutex_unlock(&g_lock);
 
@@ -285,7 +377,9 @@ static void render_task(str_buf *sb, const push_task *t, bool detail)
     sb_printf(sb, "{\"id\":%d,\"state\":\"%s\"", t->id, state_name(t->state));
     sb_printf(sb, ",\"progress\":%.2f", progress);
     sb_printf(sb, ",\"position_ms\":%" PRId64, pos / 1000);
-    sb_printf(sb, ",\"total_duration_ms\":%" PRId64, total / 1000);
+    /* total<=0 表示时长未知（直播流或无法探测）：时长报 -1，进度只能看墙钟 elapsed_ms */
+    sb_printf(sb, ",\"total_duration_ms\":%" PRId64, total > 0 ? total / 1000 : -1);
+    sb_printf(sb, ",\"live\":%s", total > 0 ? "false" : "true");
     sb_printf(sb, ",\"elapsed_ms\":%" PRId64, elapsed_ms);
     sb_printf(sb, ",\"cuda\":%s", t->cuda ? "true" : "false");
     sb_printf(sb, ",\"rtsp\":");
@@ -345,9 +439,12 @@ static void handle_create(struct mg_connection *c, struct mg_http_message *hm)
         reply_error(c, 400, "input and rtsp are required");
         goto out;
     }
-    if (access(input, R_OK) != 0) {
-        reply_error(c, 400, "input file is not readable");
-        goto out;
+    {
+        const char *input_err = validate_input(input);
+        if (input_err) {
+            reply_error(c, 400, input_err);
+            goto out;
+        }
     }
     if (!logo || *logo == '\0') {
         free(logo);
@@ -536,8 +633,9 @@ static void http_fn(struct mg_connection *c, int ev, void *ev_data)
         str_buf sb;
         sb_init(&sb, 128);
         pthread_mutex_lock(&g_lock);
-        sb_printf(&sb, "{\"status\":\"ok\",\"tasks\":%d,\"uptime_seconds\":%lld}",
-                  g_task_count, (long long)(time(NULL) - g_started_at));
+        sb_printf(&sb, "{\"status\":\"ok\",\"version\":\"%s\",\"tasks\":%d,\"uptime_seconds\":%lld}",
+                  AVLAOFLCH_VERSION, g_task_count,
+                  (long long)(time(NULL) - g_started_at));
         pthread_mutex_unlock(&g_lock);
         reply_json(c, 200, &sb);
         return;
@@ -583,11 +681,25 @@ static void print_usage(int level, const char *prog)
     av_log(NULL, level,
             "usage: %s [-p port]\n"
             "\n"
+            "PushStreamServer V%s\n"
             "REST 推流服务（Mongoose），每个任务在独立线程中执行推流。\n"
             "\n"
             "选项:\n"
-            "  -p port          监听端口，默认 %d\n"
-            "  -h, --help       显示本帮助并退出\n"
+            "  -p port                   监听端口，默认 %d\n"
+            "  -h, --help                显示本帮助并退出\n"
+            "\n"
+            "输入来源:\n"
+            "  input 可以是本地文件路径，也可以是 http(s)/rtsp/rtmp/udp/rtp/mmsh/ftp 等\n"
+            "  流式地址；一律流式读、流式推，不下载到本地中转。s3:// 不支持，\n"
+            "  请换成 http(s) 预签名地址。\n"
+            "\n"
+            "S3 选项（subtitle/logo 支持 s3://bucket/key 与 http(s) 直链）:\n"
+            "  --s3-endpoint URL         自建 S3/MinIO 地址，如 http://127.0.0.1:9000；不填走 AWS S3\n"
+            "  --s3-region REGION        S3 区域，默认 us-east-1\n"
+            "  --s3-access-key KEY       S3 Access Key\n"
+            "  --s3-secret-key SECRET    S3 Secret Key\n"
+            "  --s3-session-token TOKEN  临时凭证 token（可选）\n"
+            "  --s3-insecure             跳过 HTTPS 证书校验（自签名 MinIO）\n"
             "\n"
             "接口:\n"
             "  GET    /api/v1/health              健康检查\n"
@@ -596,7 +708,7 @@ static void print_usage(int level, const char *prog)
             "  GET    /api/v1/tasks/{id}          任务详情与推流进度\n"
             "  POST   /api/v1/tasks/{id}/cancel   取消任务\n"
             "  DELETE /api/v1/tasks/{id}          取消任务\n",
-            prog, DEFAULT_PORT);
+            prog, AVLAOFLCH_VERSION, DEFAULT_PORT);
 }
 
 int main(int argc, char **argv)
@@ -608,6 +720,18 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if ((!strcmp(argv[i], "-p") || !strcmp(argv[i], "--port")) && i + 1 < argc) {
             port = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--s3-endpoint") && i + 1 < argc) {
+            g_s3.endpoint = argv[++i];
+        } else if (!strcmp(argv[i], "--s3-region") && i + 1 < argc) {
+            g_s3.region = argv[++i];
+        } else if (!strcmp(argv[i], "--s3-access-key") && i + 1 < argc) {
+            g_s3.access_key = argv[++i];
+        } else if (!strcmp(argv[i], "--s3-secret-key") && i + 1 < argc) {
+            g_s3.secret_key = argv[++i];
+        } else if (!strcmp(argv[i], "--s3-session-token") && i + 1 < argc) {
+            g_s3.session_token = argv[++i];
+        } else if (!strcmp(argv[i], "--s3-insecure")) {
+            g_s3.insecure = true;
         } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
             print_usage(AV_LOG_INFO, argv[0]);
             return 0;
@@ -633,6 +757,9 @@ int main(int argc, char **argv)
         return 1;
     }
     av_log(NULL, AV_LOG_INFO, "PushStreamServer listening on %s\n", url);
+    if (g_s3.access_key)
+        av_log(NULL, AV_LOG_INFO, "S3 已配置: endpoint=%s region=%s\n",
+               g_s3.endpoint ? g_s3.endpoint : "aws", g_s3.region);
 
     for (;;)
         mg_mgr_poll(&mgr, 200);

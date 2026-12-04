@@ -22,7 +22,8 @@ add_library( avlaoflch SHARED
     complex_filter.c
     subtitle.c
     push_stream_thread.c
-    push_stream_cuda_thread.c)
+    push_stream_cuda_thread.c
+    push_stream.c)
 target_link_libraries(avlaoflch ${FFMPEG_LIB})
 
 # 两个构建产物：仅入口不同，真正的管线都在 libavlaoflch 中
@@ -37,15 +38,18 @@ add_executable(PushStream push_stream_main.c)
 target_link_libraries(PushStream ${FFMPEG_LIB} ${FFMPEG_LIB_THREAD} avlaoflch)
 
 # REST 推流服务：Mongoose HTTP 接口，每个任务在独立线程中执行推流
+# s3_fetch 负责把 s3:// 与 http(s) 资源下载到本地临时文件（字幕/Logo）
 add_executable(PushStreamServer
     push_stream_server.c
+    s3_fetch.c
     third_party/mongoose/mongoose.c)
 target_include_directories(PushStreamServer PRIVATE third_party/mongoose)
 target_compile_features(PushStreamServer PRIVATE c_std_11)
-target_link_libraries(PushStreamServer ${FFMPEG_LIB} ${FFMPEG_LIB_THREAD} avlaoflch pthread)
+target_link_libraries(PushStreamServer ${FFMPEG_LIB} ${FFMPEG_LIB_THREAD} avlaoflch pthread ssl crypto)
 
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/complex_filter.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/push_stream_cuda_thread.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/push_stream_thread.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/subtitle.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/drawutils.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
+file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/version.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)

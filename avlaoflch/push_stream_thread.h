@@ -5,12 +5,7 @@
 #ifndef PUSH_STREAM_LAOFLCH_THREAD_H
 #define PUSH_STREAM_LAOFLCH_THREAD_H
 
-#include <stdbool.h>
-#include <stdint.h>
-#include <libavutil/frame.h>
-#include "complex_filter.h"
-
-/*  push2rtsp_sub_logo_thread
+/*  push2trtsp_sub_logo_thread
  * 将视频流通过rtsp协议推送到直播服务器，硬编字幕,并实现logo 的周期淡入淡出
  * 
  *

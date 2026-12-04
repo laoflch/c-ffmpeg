@@ -4,7 +4,11 @@
 # 容器后台常驻、端口 8099 对外服务；推流任务通过 REST 接口创建，
 # 任务输入文件的绝对路径必须在容器内可见，因此下面把媒体目录按原路径只读挂载。
 #
-# 用法：./docker/server/run.sh
+# 用法：./docker/server/run.sh [额外的 PushStreamServer 参数...]
+#
+# 例如接入自建 MinIO：
+#   ./docker/server/run.sh --s3-endpoint http://127.0.0.1:9000 \
+#       --s3-region us-east-1 --s3-access-key KEY --s3-secret-key SECRET
 #
 # 环境变量：
 #   IMAGE       镜像名，默认 c-ffmpeg-server:latest
@@ -34,5 +38,6 @@ exec docker run -d \
     -v "${CUDA_ROOT}:/opt/cuda:ro" \
     -v /usr/share/fonts:/usr/share/fonts:ro \
     -v /etc/fonts:/etc/fonts:ro \
+    -v /etc/ssl/certs:/etc/ssl/certs:ro \
     "${MOUNTS[@]+"${MOUNTS[@]}"}" \
-    "${IMAGE}" -p "${PORT}"
+    "${IMAGE}" -p "${PORT}" "$@"

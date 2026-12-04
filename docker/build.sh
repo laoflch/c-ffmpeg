@@ -50,7 +50,7 @@ install -m 0755 "${BIN_SRC}/${EXE}" "${STAGE}/bin/${EXE}"
 install -m 0644 "${BIN_SRC}/libavlaoflch.so" "${STAGE}/bin/libavlaoflch.so"
 
 # 依赖闭包：需要与运行期一致的库搜索路径才能让 ldd 解析到自定义 FFmpeg
-LD_LIBRARY_PATH="${BIN_SRC}:/workspace/ffmpeg/lib:/usr/local/lib:/usr/local/cuda-11.8/lib64:${LD_LIBRARY_PATH:-}" \
+LD_LIBRARY_PATH="${BIN_SRC}:/workspace/ffmpeg/lib:/usr/local/lib:/usr/local/cuda-11.8/lib64:${HERE}/libcache:${LD_LIBRARY_PATH:-}" \
     ldd "${BIN_SRC}/${EXE}" \
     | awk '/=> \//{print $3} /^[[:space:]]*\/.*\.so/{print $1}' \
     | sort -u > "${STAGE}/deps.txt"

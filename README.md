@@ -21,6 +21,8 @@ c-ffmpeg 是基于 FFmpeg 封装的流处理函数库，用于给 Go、Java 等�
 | `avlaoflch/push_stream_thread_m.c` | `PushStreamThread` 可执行文件入口 |
 | `avlaoflch/push_stream_main.c` | `PushStream` 统一入口，`-c/--cuda` 切换硬件加速 |
 | `avlaoflch/push_stream_server.c` | `PushStreamServer` 入口：基于 Mongoose 的 REST 推流服务 |
+| `avlaoflch/s3_fetch.c/.h` | S3/HTTP 远程资源下载：SigV4 签名、HTTPS、临时文件落地 |
+| `avlaoflch/version.h` | 全项目统一版本号（`AVLAOFLCH_VERSION`），改这一处即可同步所有可执行文件与 REST 接口 |
 | `avlaoflch/third_party/mongoose/` | 内置 Mongoose 7.23 单文件源码（HTTP 服务） |
 | `docker/push/` | 一次性推流容器：`PushStream` + Dockerfile/入口/启动脚本 |
 | `docker/server/` | REST 推流服务容器：`PushStreamServer` + Dockerfile/入口/启动脚本 |
@@ -83,7 +85,7 @@ PushStreamCudaThread  <input> <subtitle> <rtsp_url> <video_index> <audio_index> 
 
 | 参数 | 说明 |
 | --- | --- |
-| `input` | 输入媒体文件路径（如 `.mkv`/`.mp4`） |
+| `input` | 输入媒体来源：本地文件路径（如 `.mkv`/`.mp4`），或 `http(s)://`/`rtsp://`/`rtmp://`/`udp://` 等 libavformat 原生流式地址 |
 | `subtitle` | 外挂字幕文件路径（`.ass`/`.srt`），传 `""` 表示不加载外挂字幕 |
 | `rtsp_url` | RTSP 推流地址，如 `rtsp://127.0.0.1:5544/live/test` |
 | `video_index` | 视频流索引（`ffprobe` 输出的 `index`） |
@@ -183,13 +185,70 @@ curl -X POST localhost:8099/api/v1/tasks -H 'Content-Type: application/json' -d 
   "cuda": true
 }'
 
+# 创建任务：流式输入（远端 HLS 直连推流，不落盘）
+curl -X POST localhost:8099/api/v1/tasks -H 'Content-Type: application/json' -d '{
+  "input": "https://example.com/live/index.m3u8",
+  "rtsp": "rtsp://127.0.0.1:5544/live/test",
+  "video_index": 0,
+  "audio_index": 1,
+  "subtitle_index": -1
+}'
+
 curl localhost:8099/api/v1/tasks          # 任务列表
-curl localhost:8099/api/v1/tasks/1        # 单个任务详情（progress/position_ms/total_duration_ms/elapsed_ms）
+curl localhost:8099/api/v1/tasks/1        # 单个任务详情（progress/position_ms/total_duration_ms/elapsed_ms/live）
 curl -X DELETE localhost:8099/api/v1/tasks/1   # 取消任务
 curl localhost:8099/api/v1/health         # 健康检查
 ```
 
 `state` 取值：`running`、`canceling`、`finished`、`failed`、`canceled`。进度来自管线的 `pass_duration/total_duration`，HTTP 线程只做只读采样。任务上限 64 个。
+
+### 输入来源：只做流式读、流式推
+
+`input` 支持两类来源，一律由 libavformat 边读边推，服务端**不做任何“下载到本地再推流”的中转**：
+
+| 写法 | 说明 |
+| --- | --- |
+| `/path/to/x.mkv` | 本地文件；容器内必须可见（依赖 `MEDIA_ROOTS` 挂载） |
+| `https://host/x.m3u8`、`rtsp://...`、`rtmp://...`、`udp://...` | 流式地址，直连 demux 后推流；无需挂载、无需落盘 |
+
+白名单外的协议一律 400：`s3://` 需要 SDK 签名下载，`file`/`concat`/`subfile`/`pipe`/`crypto` 属于本地或拼装语义，都与“流式读流式推”冲突。`s3://` 想当输入用时，先签出 `http(s)` 预签名地址再传进来。
+
+流式输入会自动追加打开参数：`rw_timeout=15s`、`reconnect=1`、`reconnect_streamed=1`、`reconnect_delay_max=5`、`probesize/analyzeduration=5s`，`rtsp://` 额外强制 `rtsp_transport=tcp`。本地文件保持原行为。
+
+进度口径：拿不到总时长（直播/未知）时任务详情返回 `"live":true`、`"total_duration_ms":-1`，`progress` 恒 0，进度只能看 `elapsed_ms`（墙钟）与 `position_ms`（已推位置）；点播文件（本地或 http 直链）`live:false`，`progress` 正常递增。快进/快退当前未实现（管线内 `av_seek_frame` 路径是注释状态），流式源天然不可 seek。
+
+`/api/v1/health` 返回 `version` 字段（当前 `0.1.0`）；`PushStream`、`PushStreamThread`、`PushStreamCudaThread`、`PushStreamServer` 的 `-h/--help` 首行同样带版本号。版本号统一定义在 `avlaoflch/version.h` 的 `AVLAOFLCH_VERSION`，只改这一处即可全局同步。
+
+### 从 S3 获取字幕与 Logo
+
+任务的 `subtitle`、`logo` 字段支持三种写法：
+
+| 写法 | 说明 |
+| --- | --- |
+| `/path/to/x.ass` | 本地路径，容器内必须可见 |
+| `s3://bucket/key` | 按 AWS SigV4 签名下载（需要凭证） |
+| `http(s)://host/path` | 直接 GET，适用于预签名 URL 或公网可读对象（不签名） |
+
+S3 参数通过服务启动参数传入：
+
+```shell
+./build/avlaoflch/PushStreamServer -p 8099 \
+    --s3-endpoint http://127.0.0.1:9000 \
+    --s3-region us-east-1 \
+    --s3-access-key AKIA... \
+    --s3-secret-key ... 
+```
+
+- 配了 `--s3-endpoint` 时按 path-style 访问（`/bucket/key`），适配 MinIO 等自建服务；不配则按 `bucket.s3.<region>.amazonaws.com` 访问 AWS。
+- 临时凭证可加 `--s3-session-token`；自签名 HTTPS 证书加 `--s3-insecure` 跳过校验。
+- 下载的资源落到 `/tmp/ps_s3_*.ass|.png`，推流任务结束（含取消、失败）后自动删除。
+
+容器里同样直接追加参数：
+
+```shell
+./docker/server/run.sh --s3-endpoint http://127.0.0.1:9000 \
+    --s3-region us-east-1 --s3-access-key KEY --s3-secret-key SECRET
+```
 
 ## 函数说明
 
