@@ -146,7 +146,7 @@ void *grow_array(void *array, int elem_size, int *size, int new_size)
 }
 
 TaskHandleProcessInfo *task_handle_process_info_alloc(){
-    TaskHandleProcessInfo *info = av_malloc(sizeof(*info));
+    TaskHandleProcessInfo *info = av_mallocz(sizeof(*info));
 
     info->width=0;
     info->height=0;
@@ -155,9 +155,9 @@ TaskHandleProcessInfo *task_handle_process_info_alloc(){
     info->bit_rate=0;
     info->audio_channel_layout=0;
 
-    TaskHandleProcessControl *tc= av_malloc(sizeof(*tc));
-    EncodecParameter *ep= av_malloc(sizeof(*ep));
-    PushRtspParameter *prp=av_malloc(sizeof(*prp));
+    TaskHandleProcessControl *tc= av_mallocz(sizeof(*tc));
+    EncodecParameter *ep= av_mallocz(sizeof(*ep));
+    PushRtspParameter *prp=av_mallocz(sizeof(*prp));
 
 
 
