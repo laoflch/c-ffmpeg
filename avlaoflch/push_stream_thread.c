@@ -649,7 +649,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
           //enc_ctx->time_base.den=24000;
           //enc_ctx->time_base.num=1001;   
           enc_ctx->time_base=av_inv_q(input_streams[nb_input_streams-1]->dec_ctx->framerate) ;  
-          av_log(NULL,AV_LOG_DEBUG,"video stream time base:{%d %d} bitrate :%d \n",enc_ctx->time_base.den,enc_ctx->time_base.num,enc_ctx->bit_rate);
+          av_log(NULL,AV_LOG_INFO,"video stream time base:{%d %d} framerate:{%d %d} src_tb:{%d %d} bitrate :%d \n",enc_ctx->time_base.den,enc_ctx->time_base.num,input_streams[nb_input_streams-1]->dec_ctx->framerate.num,input_streams[nb_input_streams-1]->dec_ctx->framerate.den,input_streams[nb_input_streams-1]->dec_ctx->time_base.num,input_streams[nb_input_streams-1]->dec_ctx->time_base.den,enc_ctx->bit_rate);
           //设置编码Context的尺寸 
 
           if(task_handle_process_info->width>0&&task_handle_process_info->height>0){
@@ -839,6 +839,13 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
             av_dict_set(&output_stream->encoder_opts,"preset",task_handle_process_info->encodec_para->v_preset,0);
             //av_dict_set(&output_stream->encoder_opts,"tune","ull",0)};
           };
+          /* nvenc 默认开 B 帧时会输出约 -1.1e7（≈-125 秒）的起始 dts，
+           * 推到 mpegts/RTSP 会造成 DTS 回绕和音画错位，这里关掉 B 帧。 */
+          if (if_hw && output_stream->enc && strstr(output_stream->enc->name, "nvenc")) {
+            av_dict_set(&output_stream->encoder_opts, "b_frames", "0", 0);
+            enc_ctx->max_b_frames = 0;
+            enc_ctx->has_b_frames = 0;
+          }
           //nvenc的preset不宜过低，过低也将出现视频卡顿
 
           // }
@@ -2073,6 +2080,17 @@ end:
                   //av_packet_rescale_ts(out_pkt,input_streams[stream_mapping[pkt->stream_index]]->st->time_base,output_streams[stream_mapping[pkt->stream_index]]->st->time_base);
                   //printf("dec_frame:pts:%"PRId64" dts:%"PRId64" duration %d base_time:{%d %d} delay:%f  mod: %d\n",out_pkt->pts,out_pkt->dts, out_pkt->duration,input_streams[0]->st->time_base.num,input_streams[0]->st->time_base.den,out_pkt->dts%8);
                   av_packet_rescale_ts(out_pkt,(*enc_ctx)->time_base,output_streams[stream_mapping[pkt->stream_index]]->st->time_base);
+                  /* nvenc 若仍给出负 dts，直接用 pts 顶上，避免 ts 里 DTS 回绕导致音画错位。 */
+                  if (filter_graph_des->if_hw && out_pkt->dts < 0)
+                    out_pkt->dts = out_pkt->pts;
+                  {
+                    static int vdbg = 0;
+                    if ((vdbg++ % 24) == 0)
+                      av_log(NULL, AV_LOG_INFO, "[vout] n=%d pts=%"PRId64" dts=%"PRId64" out_tb=%d/%d\n",
+                             vdbg, out_pkt->pts, out_pkt->dts,
+                             output_streams[stream_mapping[pkt->stream_index]]->st->time_base.num,
+                             output_streams[stream_mapping[pkt->stream_index]]->st->time_base.den);
+                  }
                   ///out_pkt->duration-=1;
 
                   //为了避免encodec后的packet的dts出现与上一帧重复的情况，对于当前帧小于或者等于上一帧,用上一帧加一替代。
