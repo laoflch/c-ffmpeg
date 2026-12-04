@@ -474,7 +474,16 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
 
   /*打开RTSP视频推流Context
   */ 
-  avformat_alloc_output_context2(&ofmt_ctx, NULL, "RTSP", rtsp_push_path);
+  /* 目标封装：rtmp:// 走 FLV，其余（rtsp://）保持 RTSP。
+   * 原先写死 RTSP，导致 rtmp 地址也用 rtsp muxer，推流必然失败。 */
+  const char *push_oformat = (strncmp(rtsp_push_path, "rtmp", 4) == 0) ? "flv" : "RTSP";
+  avformat_alloc_output_context2(&ofmt_ctx, NULL, push_oformat, rtsp_push_path);
+
+  /* RTMP 的封装是 FLV，flv muxer 只支持 H.264（写 HEVC 会直接 -ENOSYS）。
+   * 目标为 rtmp:// 时把视频编码切到 H.264：CUDA 走 h264_nvenc，CPU 走 libx264。 */
+  int force_h264_output = (strncmp(rtsp_push_path, "rtmp", 4) == 0);
+  av_log(NULL, AV_LOG_INFO, "output format:%s force_h264:%d\n",
+         ofmt_ctx->oformat->name, force_h264_output);
   if (!ofmt_ctx) {
     av_log(NULL,AV_LOG_ERROR,  "Could not create output context\n");
     ret = AVERROR_UNKNOWN;
@@ -507,6 +516,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
   ofmt = ofmt_ctx->oformat;
 
 
+  int flv_video_out_count = 0;
   for (i = 0; i < ifmt_ctx->nb_streams; i++) {
     stream_mapping[i] = -1;
 
@@ -543,6 +553,14 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
       }
     }
 
+    /* FLV 封装只允许一路视频；RTMP 时跳过额外视频流（例如 mkv 里的第二路 1080p / 封面图）。
+     * 否则 flv muxer 会报 "at most one video stream is supported in flv" 并 -22。 */
+    if (force_h264_output && in_codecpar->codec_type == AVMEDIA_TYPE_VIDEO && flv_video_out_count >= 1) {
+      av_log(NULL, AV_LOG_WARNING, "skip extra video stream #%d for FLV/RTMP\n", i);
+      stream_mapping[i] = -1;
+      continue;
+    }
+
     if(in_codecpar->codec_type == AVMEDIA_TYPE_AUDIO||in_codecpar->codec_type==AVMEDIA_TYPE_VIDEO){
 
       //新建ofmt_ctx的输出流
@@ -552,6 +570,9 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
         ret = AVERROR_UNKNOWN;
         goto end;
       }
+
+      if (in_codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+        flv_video_out_count++;
 
 
       /*进入解编码处理
@@ -569,7 +590,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
         }else if (in_codecpar->codec_type == AVMEDIA_TYPE_VIDEO){
 
           //视频
-          output_stream = add_output_stream_cup(ofmt_ctx, nb_output_streams-1,if_hw, in_codecpar->codec_type,task_handle_process_info->video_codec_id,output_streams);
+          output_stream = add_output_stream_cup(ofmt_ctx, nb_output_streams-1,if_hw, in_codecpar->codec_type,(force_h264_output?AV_CODEC_ID_H264:task_handle_process_info->video_codec_id),output_streams);
           //printf("##################121-1 %d  \n",output_stream->enc_ctx);
         }
 
@@ -661,6 +682,16 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
           
 
           enc_ctx->sample_aspect_ratio = input_streams[nb_input_streams-1]->dec_ctx->sample_aspect_ratio;
+          /* 空字幕帧尺寸必须与滤镜 buffer 源（编码尺寸）一致，
+           * 否则 av_buffersrc 每帧都会报 "Changing video frame properties" 并拒帧。 */
+          {
+            AVFrame *old_empty = *(filter_graph_des->subtitle_empty_frame);
+            av_frame_free(&*(filter_graph_des->subtitle_empty_frame));
+            gen_empty_layout_frame_yuva420p(filter_graph_des->subtitle_empty_frame,
+                                            enc_ctx->width, enc_ctx->height);
+            if (*(filter_graph_des->subtitle_frame) == old_empty)
+              *(filter_graph_des->subtitle_frame) = *(filter_graph_des->subtitle_empty_frame);
+          }
           if(task_handle_process_info&&task_handle_process_info->encodec_para&&task_handle_process_info->encodec_para->v_gop_size){
             enc_ctx->gop_size=task_handle_process_info->encodec_para->v_gop_size;
           }
@@ -788,7 +819,11 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
 
         if(in_codecpar->codec_type==AVMEDIA_TYPE_VIDEO){
           if(if_hw){
-            enc_ctx->hw_device_ctx=av_buffer_ref(input_streams[nb_input_streams-1]->dec_ctx->hw_device_ctx);
+            if(input_streams[nb_input_streams-1]->dec_ctx->hw_device_ctx){
+              enc_ctx->hw_device_ctx=av_buffer_ref(input_streams[nb_input_streams-1]->dec_ctx->hw_device_ctx);
+            }else if(av_hwdevice_ctx_create(&enc_ctx->hw_device_ctx, AV_HWDEVICE_TYPE_CUDA, NULL, NULL, 0)<0){
+              av_log(NULL,AV_LOG_ERROR,"Failed to create CUDA device for encoder\n");
+            }
             //需要重新设置hw_frames_ctx否则无法修改hw_frames_ctx的sw_format
             //(*enc_ctx)->hw_frames_ctx=av_buffer_ref(frame->hw_frames_ctx);
             //if(0){
@@ -959,7 +994,9 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
             av_log(NULL, AV_LOG_ERROR, "close video recv thread failed!\n");
 
           }
+          has_start_video_handle=false;
           ret =pthread_join(aid,NULL);
+          has_start_audio_handle=false;
           if(ret){
             av_log(NULL, AV_LOG_ERROR, "close audio recv thread failed!\n");
 
@@ -1287,6 +1324,21 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
       }
 
 end:
+      /* 取消/结束时先把解码线程停掉再释放 dec_ctx：
+       * cuvid 硬解在 avcodec_send_packet 里会回调显示队列，上下文被释放后再回调会 use-after-free。 */
+      if (has_start_video_handle) {
+        if (video_pkt_queue && *video_pkt_queue)
+          av_thread_message_queue_set_err_recv(*video_pkt_queue, AVERROR_EOF);
+        pthread_join(vid, NULL);
+        has_start_video_handle = false;
+      }
+      if (has_start_audio_handle) {
+        if (audio_pkt_queue && *audio_pkt_queue)
+          av_thread_message_queue_set_err_recv(*audio_pkt_queue, AVERROR_EOF);
+        pthread_join(aid, NULL);
+        has_start_audio_handle = false;
+      }
+
       av_frame_free(&frame);
       av_frame_free(&new_logo_frame);
       av_log(NULL,AV_LOG_INFO,"free frame & new_logo_frame:  \n");
@@ -1298,10 +1350,14 @@ end:
       avformat_free_context(ifmt_ctx);
       av_log(NULL,AV_LOG_INFO,"free ifmt_ctx: \n");
 
-      /* close output */
-      if (ofmt_ctx && !(ofmt->flags & AVFMT_NOFILE))
-        avio_closep(&ofmt_ctx->pb);
-      av_write_trailer(ofmt_ctx);
+      /* close output：必须先写 trailer（FLV 会写 EOS tag，需要 pb），再关 AVIO。
+       * 顺序反了会在 flv_write_trailer -> avio_w8(pb=NULL) 崩溃。 */
+      if (ofmt_ctx) {
+        if (ofmt_ctx->pb && !(ofmt->flags & AVFMT_NOFILE))
+          av_write_trailer(ofmt_ctx);
+        if (ofmt_ctx->pb)
+          avio_closep(&ofmt_ctx->pb);
+      }
 
 
       avformat_free_context(ofmt_ctx);
@@ -1570,6 +1626,12 @@ end:
 
             AVFrame *logo_frame;//,*subtitle_empty_frame; 
             AVBufferSrcParameters *main_buffersrc_par,*subtitle_buffersrc_par;
+            /* CUDA 路径：scale 与 overlay(logo/字幕) 全部交给 CUDA 滤镜在 GPU 上完成 */
+            bool gpu_graph = filter_graph_des->if_hw;
+            const char *main_src_name    = gpu_graph ? "buffer@main_src"   : "Parsed_buffer_0";
+            const char *logo_src_name    = gpu_graph ? "buffer@logo_src"   : "Parsed_buffer_1";
+            const char *sub_src_name     = gpu_graph ? "buffer@sub_src"    : "Parsed_buffer_2";
+            const char *result_sink_name = gpu_graph ? "buffersink@out"    : "Parsed_buffersink_5";
             logo_frame=*(filter_graph_des->logo_frame);
             if(  *filter_graph==NULL ){
               AVFilterGraph *filter_graph_point;
@@ -1594,24 +1656,57 @@ end:
               AVBPrint args;
               av_bprint_init(&args, 0, AV_BPRINT_SIZE_AUTOMATIC);
 
-              av_bprintf(&args,
-                  "buffer=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[main];"
-                  "buffer=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[logo];"
-
-                  "buffer=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[subtitle];"
-
-                  "[main][logo]overlay=x=W-w:y=H-h-%d[main_logo];"
-                  "[main_logo][subtitle]overlay=x=(W-w)/2:y=H-h-%d[result];"
-
-                  //"[main]format=yuv420p[result_2];" 
-                  //"[result]scale_cuda=format=yuv420p[result_2];"
-                  "[result]buffersink",
-                  dec_ctx->width, dec_ctx->height,frame->format, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,//  (*enc_ctx)->width,(*enc_ctx)->height,
-                  logo_frame->width,logo_frame->height,AV_PIX_FMT_RGBA,tb.num,tb.den,sar.num, sar.den,fr.num,fr.den,
-                  (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,ENCODE_ALIGN_BITS,ENCODE_ALIGN_BITS
-                  //frame->width-logo_frame->width,frame->height-logo_frame->height
-                  //,1920,808
-                  );
+              if (gpu_graph) {
+                if (frame->format == AV_PIX_FMT_CUDA) {
+                  /* 硬解：main 已是 CUDA 帧，scale_cuda 直接缩放到编码尺寸 */
+                  av_bprintf(&args,
+                      "buffer@main_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[main_buffer];"
+                      "[main_buffer]scale_cuda@main_scale=%d:%d:format=yuv420p[main];"
+                      "buffer@logo_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[logo_buffer];"
+                      "[logo_buffer]format@logo_fmt=yuva420p,hwupload_cuda@logo_up[logo];"
+                      "buffer@sub_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[subtitle_buffer];"
+                      "[subtitle_buffer]scale@sub_scale=%d:%d:flags=bilinear,format@sub_fmt=yuva420p,hwupload_cuda@sub_up[subtitle];"
+                      "[main][logo]overlay_cuda@ov_logo=x=W-w:y=H-h-%d[main_logo];"
+                      "[main_logo][subtitle]overlay_cuda@ov_sub=x=(W-w)/2:y=H-h-%d[result];"
+                      "[result]buffersink@out",
+                      dec_ctx->width, dec_ctx->height, frame->format, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
+                      (*enc_ctx)->width,(*enc_ctx)->height,
+                      logo_frame->width,logo_frame->height,AV_PIX_FMT_RGBA,tb.num,tb.den,sar.num, sar.den,fr.num,fr.den,
+                      (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
+                      (*enc_ctx)->width, (*enc_ctx)->height,
+                      ENCODE_ALIGN_BITS,ENCODE_ALIGN_BITS);
+                } else {
+                  /* 软解回退：软件帧先 hwupload 到 GPU，再 scale_cuda */
+                  av_bprintf(&args,
+                      "buffer@main_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[main_buffer];"
+                      "[main_buffer]hwupload_cuda@main_up,scale_cuda@main_scale=%d:%d:format=yuv420p[main];"
+                      "buffer@logo_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[logo_buffer];"
+                      "[logo_buffer]format@logo_fmt=yuva420p,hwupload_cuda@logo_up[logo];"
+                      "buffer@sub_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[subtitle_buffer];"
+                      "[subtitle_buffer]scale@sub_scale=%d:%d:flags=bilinear,format@sub_fmt=yuva420p,hwupload_cuda@sub_up[subtitle];"
+                      "[main][logo]overlay_cuda@ov_logo=x=W-w:y=H-h-%d[main_logo];"
+                      "[main_logo][subtitle]overlay_cuda@ov_sub=x=(W-w)/2:y=H-h-%d[result];"
+                      "[result]buffersink@out",
+                      dec_ctx->width, dec_ctx->height, frame->format, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
+                      (*enc_ctx)->width,(*enc_ctx)->height,
+                      logo_frame->width,logo_frame->height,AV_PIX_FMT_RGBA,tb.num,tb.den,sar.num, sar.den,fr.num,fr.den,
+                      (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
+                      (*enc_ctx)->width, (*enc_ctx)->height,
+                      ENCODE_ALIGN_BITS,ENCODE_ALIGN_BITS);
+                }
+              } else {
+                /* CPU 路径：保持原有 CPU overlay */
+                av_bprintf(&args,
+                    "buffer=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[main];"
+                    "buffer=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[logo];"
+                    "buffer=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[subtitle];"
+                    "[main][logo]overlay=x=W-w:y=H-h-%d[main_logo];"
+                    "[main_logo][subtitle]overlay=x=(W-w)/2:y=H-h-%d[result];"
+                    "[result]buffersink",
+                    dec_ctx->width, dec_ctx->height,frame->format, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
+                    logo_frame->width,logo_frame->height,AV_PIX_FMT_RGBA,tb.num,tb.den,sar.num, sar.den,fr.num,fr.den,
+                    (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,ENCODE_ALIGN_BITS,ENCODE_ALIGN_BITS);
+              }
 
 
               ret = avfilter_graph_parse2(filter_graph_point, args.str, &inputs, &outputs);
@@ -1623,6 +1718,13 @@ end:
               //printf("##########################1213########################\n");
               main_buffersrc_par=av_buffersrc_parameters_alloc();
               memset(main_buffersrc_par,0,sizeof(*main_buffersrc_par));
+              if (gpu_graph && frame->format == AV_PIX_FMT_CUDA) {
+                /* 硬解帧是 CUDA 硬件帧，buffer 源必须带上 hw_frames_ctx，
+                 * 否则下游 scale_cuda/overlay_cuda 取不到 AVHWFramesContext。 */
+                main_buffersrc_par->format = AV_PIX_FMT_CUDA;
+                if (frame->hw_frames_ctx)
+                  main_buffersrc_par->hw_frames_ctx = av_buffer_ref(frame->hw_frames_ctx);
+              }
 
               //main_buffersrc_par->format=AV_PIX_FMT_UDA;
               //main_buffersrc_par->hw_frames_ctx=av_buffer_ref(frame->hw_frames_ctx);
@@ -1631,7 +1733,7 @@ end:
               //filter_graph_des->main_src_hw_frames_ctx=&main_buffersrc_par->hw_frames_ctx;
 
               //根据 名字 找到 AVFilterContext
-              mainsrc_ctx_point = avfilter_graph_get_filter(filter_graph_point, "Parsed_buffer_0");
+              mainsrc_ctx_point = avfilter_graph_get_filter(filter_graph_point, main_src_name);
 
 
 
@@ -1643,13 +1745,39 @@ end:
 
 
 
-              logo_ctx_point = avfilter_graph_get_filter(filter_graph_point, "Parsed_buffer_1");
+              logo_ctx_point = avfilter_graph_get_filter(filter_graph_point, logo_src_name);
               *logo_ctx=logo_ctx_point;
-              subtitle_ctx_point = avfilter_graph_get_filter(filter_graph_point, "Parsed_buffer_2");
+              subtitle_ctx_point = avfilter_graph_get_filter(filter_graph_point, sub_src_name);
               *subtitle_ctx=subtitle_ctx_point;
-              resultsink_ctx_point = avfilter_graph_get_filter(filter_graph_point, "Parsed_buffersink_5");
+              resultsink_ctx_point = avfilter_graph_get_filter(filter_graph_point, result_sink_name);
+
+              if (!mainsrc_ctx_point || !logo_ctx_point || !subtitle_ctx_point || !resultsink_ctx_point) {
+                printf("Cannot find filter instances: main=%p logo=%p sub=%p sink=%p\n",
+                       (void *)mainsrc_ctx_point, (void *)logo_ctx_point,
+                       (void *)subtitle_ctx_point, (void *)resultsink_ctx_point);
+                return -1;
+              }
 
               *resultsink_ctx=resultsink_ctx_point;
+
+              /* CUDA 路径：hwupload_cuda 需要 hw_device_ctx；优先复用解码器的 CUDA 设备，
+               * 保证滤镜与 nvenc 在同一个 CUDA context 里。 */
+              if (gpu_graph) {
+                AVBufferRef *dev_ref = NULL;
+                if (dec_ctx->hw_device_ctx) {
+                  dev_ref = av_buffer_ref(dec_ctx->hw_device_ctx);
+                } else if (av_hwdevice_ctx_create(&dev_ref, AV_HWDEVICE_TYPE_CUDA, NULL, NULL, 0) < 0) {
+                  av_log(NULL, AV_LOG_ERROR, "Cannot create CUDA device for filter graph\n");
+                  dev_ref = NULL;
+                }
+                if (dev_ref) {
+                  for (unsigned fi = 0; fi < filter_graph_point->nb_filters; fi++) {
+                    av_buffer_unref(&filter_graph_point->filters[fi]->hw_device_ctx);
+                    filter_graph_point->filters[fi]->hw_device_ctx = av_buffer_ref(dev_ref);
+                  }
+                  av_buffer_unref(&dev_ref);
+                }
+              }
 
               //正式打开滤镜
               ret = avfilter_graph_config(filter_graph_point, fmt_ctx);
@@ -1808,13 +1936,15 @@ end:
 
                 } 
                 (*(filter_graph_des->subtitle_frame))->pts=s_frame_pts;
-                subtitle_buffersrc_par=av_buffersrc_parameters_alloc();
-                //memset(subtitle_buffersrc_par,0,sizeof(*subtitle_buffersrc_par));
-                subtitle_buffersrc_par->width=(*(filter_graph_des->subtitle_frame))->width;
-                subtitle_buffersrc_par->height=(*(filter_graph_des->subtitle_frame))->height;
-                subtitle_buffersrc_par->format=AV_PIX_FMT_YUVA420P;
+                                if (!gpu_graph) {
+  subtitle_buffersrc_par=av_buffersrc_parameters_alloc();
+                  //memset(subtitle_buffersrc_par,0,sizeof(*subtitle_buffersrc_par));
+                  subtitle_buffersrc_par->width=(*(filter_graph_des->subtitle_frame))->width;
+                  subtitle_buffersrc_par->height=(*(filter_graph_des->subtitle_frame))->height;
+                  subtitle_buffersrc_par->format=AV_PIX_FMT_YUVA420P;
 
-                av_buffersrc_parameters_set(*subtitle_ctx,subtitle_buffersrc_par);
+                  av_buffersrc_parameters_set(*subtitle_ctx,subtitle_buffersrc_par);
+                }
 
                 ret = av_buffersrc_add_frame_flags(*subtitle_ctx, (*(filter_graph_des->subtitle_frame)),AV_BUFFERSRC_FLAG_KEEP_REF);
 
