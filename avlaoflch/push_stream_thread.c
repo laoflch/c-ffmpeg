@@ -1657,23 +1657,25 @@ end:
               av_bprint_init(&args, 0, AV_BPRINT_SIZE_AUTOMATIC);
 
               if (gpu_graph) {
+                /* 与 c-ffmpeg-bak 一致：main 用 scale_cuda 缩放到编码尺寸，
+                 * logo / 字幕只做 hwupload_cuda（不 scale、不改像素格式，避免 PGS 位图被拉伸变形），
+                 * 结果再经 scale_cuda 统一成 yuv420p 送编码器。 */
                 if (frame->format == AV_PIX_FMT_CUDA) {
-                  /* 硬解：main 已是 CUDA 帧，scale_cuda 直接缩放到编码尺寸 */
                   av_bprintf(&args,
                       "buffer@main_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[main_buffer];"
                       "[main_buffer]scale_cuda@main_scale=%d:%d:format=yuv420p[main];"
                       "buffer@logo_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[logo_buffer];"
-                      "[logo_buffer]format@logo_fmt=yuva420p,hwupload_cuda@logo_up[logo];"
+                      "[logo_buffer]hwupload_cuda@logo_up[logo];"
                       "buffer@sub_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[subtitle_buffer];"
-                      "[subtitle_buffer]scale@sub_scale=%d:%d:flags=bilinear,format@sub_fmt=yuva420p,hwupload_cuda@sub_up[subtitle];"
+                      "[subtitle_buffer]hwupload_cuda@sub_up[subtitle];"
                       "[main][logo]overlay_cuda@ov_logo=x=W-w:y=H-h-%d[main_logo];"
                       "[main_logo][subtitle]overlay_cuda@ov_sub=x=(W-w)/2:y=H-h-%d[result];"
-                      "[result]buffersink@out",
+                      "[result]scale_cuda@out_fmt=format=yuv420p[result_2];"
+                      "[result_2]buffersink@out",
                       dec_ctx->width, dec_ctx->height, frame->format, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
                       (*enc_ctx)->width,(*enc_ctx)->height,
                       logo_frame->width,logo_frame->height,AV_PIX_FMT_RGBA,tb.num,tb.den,sar.num, sar.den,fr.num,fr.den,
                       (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
-                      (*enc_ctx)->width, (*enc_ctx)->height,
                       ENCODE_ALIGN_BITS,ENCODE_ALIGN_BITS);
                 } else {
                   /* 软解回退：软件帧先 hwupload 到 GPU，再 scale_cuda */
@@ -1681,20 +1683,21 @@ end:
                       "buffer@main_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[main_buffer];"
                       "[main_buffer]hwupload_cuda@main_up,scale_cuda@main_scale=%d:%d:format=yuv420p[main];"
                       "buffer@logo_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[logo_buffer];"
-                      "[logo_buffer]format@logo_fmt=yuva420p,hwupload_cuda@logo_up[logo];"
+                      "[logo_buffer]hwupload_cuda@logo_up[logo];"
                       "buffer@sub_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[subtitle_buffer];"
-                      "[subtitle_buffer]scale@sub_scale=%d:%d:flags=bilinear,format@sub_fmt=yuva420p,hwupload_cuda@sub_up[subtitle];"
+                      "[subtitle_buffer]hwupload_cuda@sub_up[subtitle];"
                       "[main][logo]overlay_cuda@ov_logo=x=W-w:y=H-h-%d[main_logo];"
                       "[main_logo][subtitle]overlay_cuda@ov_sub=x=(W-w)/2:y=H-h-%d[result];"
-                      "[result]buffersink@out",
+                      "[result]scale_cuda@out_fmt=format=yuv420p[result_2];"
+                      "[result_2]buffersink@out",
                       dec_ctx->width, dec_ctx->height, frame->format, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
                       (*enc_ctx)->width,(*enc_ctx)->height,
                       logo_frame->width,logo_frame->height,AV_PIX_FMT_RGBA,tb.num,tb.den,sar.num, sar.den,fr.num,fr.den,
                       (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
-                      (*enc_ctx)->width, (*enc_ctx)->height,
                       ENCODE_ALIGN_BITS,ENCODE_ALIGN_BITS);
                 }
               } else {
+
                 /* CPU 路径：保持原有 CPU overlay */
                 av_bprintf(&args,
                     "buffer=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[main];"
