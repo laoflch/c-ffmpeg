@@ -41,11 +41,14 @@ target_link_libraries(PushStream ${FFMPEG_LIB} ${FFMPEG_LIB_THREAD} avlaoflch)
 # s3_fetch 负责把 s3:// 与 http(s) 资源下载到本地临时文件（字幕/Logo）
 add_executable(PushStreamServer
     push_stream_server.c
+    fingerprint.c
     s3_fetch.c
     third_party/mongoose/mongoose.c)
 target_include_directories(PushStreamServer PRIVATE third_party/mongoose)
 target_compile_features(PushStreamServer PRIVATE c_std_11)
 target_link_libraries(PushStreamServer ${FFMPEG_LIB} ${FFMPEG_LIB_THREAD} avlaoflch pthread ssl crypto)
+
+file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/fingerprint.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
 
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/complex_filter.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/push_stream_cuda_thread.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)

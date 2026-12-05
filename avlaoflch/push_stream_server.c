@@ -32,6 +32,7 @@
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/log.h>
+#include <dirent.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -39,10 +40,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "complex_filter.h"
+#include "fingerprint.h"
 #include "mongoose.h"
 #include "push_stream_thread.h"
 #include "s3_fetch.h"
@@ -102,6 +106,296 @@ static time_t g_started_at;
 static S3Config g_s3 = {
     .region = "us-east-1",
 };
+
+/* 指纹索引：默认只驻留内存，不落盘、不依赖任何挂载目录 */
+static char g_index_path[FP_PATH_MAX] = ":memory:";
+
+/* 无状态模式（默认）：算完即通过 API 返回，不写入索引，也不提供库级查询。
+ * 只有显式给了 --index <真实路径> 才恢复原来的"累积索引 + 去重查询"行为。 */
+static bool g_stateless = true;
+
+/* 去重时忽略的最小文件字节数：蓝光原盘 BDMV/STREAM 下有大量
+ * 几百 KB ~ 1MB 的相同填充小 m2ts，按字节判重会被误报成重复片源。 */
+static int64_t g_dup_min_size = 16LL * 1024 * 1024;
+
+static void ensure_parent_dir(const char *path)
+{
+    char tmp[FP_PATH_MAX];
+    char *p;
+
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+}
+
+/* ---------------- 指纹与媒体库去重 ---------------- */
+
+#define MAX_FP_JOBS  32
+#define MAX_FP_SCANS 4
+
+typedef struct fp_job {
+    struct fp_job *next;
+    int id;
+    char *input;
+    int level;
+    int state;              /* 复用 TASK_* */
+    FpRecord rec;
+    time_t started_at;
+    time_t finished_at;
+    volatile bool cancel;
+    pthread_t tid;
+} fp_job;
+
+typedef struct fp_scan {
+    struct fp_scan *next;
+    int id;
+    char *dir;
+    int level;
+    bool force;
+    int state;
+    int total;
+    int done;
+    int failed;
+    int skipped;
+    char current[FP_PATH_MAX];
+    int64_t file_processed_ms;
+    int64_t file_total_ms;
+    time_t started_at;
+    time_t finished_at;
+    volatile bool cancel;
+    char error[FP_ERR_MAX];
+    pthread_t tid;
+} fp_scan;
+
+static fp_job *g_fp_jobs = NULL;
+static int g_fp_job_count = 0;
+static int g_fp_next_id = 1;
+static fp_scan *g_fp_scans = NULL;
+static int g_fp_scan_count = 0;
+static int g_fp_next_scan_id = 1;
+
+static fp_job *find_fp_job_locked(int id)
+{
+    fp_job *j;
+
+    for (j = g_fp_jobs; j; j = j->next)
+        if (j->id == id)
+            return j;
+    return NULL;
+}
+
+static fp_scan *find_fp_scan_locked(int id)
+{
+    fp_scan *s;
+
+    for (s = g_fp_scans; s; s = s->next)
+        if (s->id == id)
+            return s;
+    return NULL;
+}
+
+static bool has_running_scan_locked(void)
+{
+    fp_scan *s;
+
+    for (s = g_fp_scans; s; s = s->next)
+        if (s->state == TASK_RUNNING)
+            return true;
+    return false;
+}
+
+static void *fp_job_thread(void *arg)
+{
+    fp_job *j = arg;
+    int rc;
+
+    av_log(NULL, AV_LOG_INFO, "fingerprint job %d start: input=%s level=%d\n",
+           j->id, j->input, j->level);
+
+    rc = fp_compute(j->input, j->level, &j->rec, &j->cancel, NULL, NULL);
+    if (rc == 0 && !g_stateless) {
+        fp_index_append(&j->rec);
+    } else if (rc != 0 && !j->rec.error[0]) {
+        snprintf(j->rec.error, sizeof(j->rec.error), "fingerprint failed");
+    }
+
+    pthread_mutex_lock(&g_lock);
+    j->finished_at = time(NULL);
+    if (j->state == TASK_CANCELING)
+        j->state = TASK_CANCELED;
+    else
+        j->state = (rc == 0) ? TASK_FINISHED : TASK_FAILED;
+    pthread_mutex_unlock(&g_lock);
+
+    av_log(NULL, AV_LOG_INFO, "fingerprint job %d end: rc=%d elapsed=%lldms state=%s\n",
+           j->id, rc, (long long)j->rec.elapsed_ms,
+           rc == 0 ? "finished" : "failed");
+    return NULL;
+}
+
+/* ---------------- 目录遍历 ---------------- */
+
+static bool media_ext_ok(const char *name)
+{
+    static const char *const exts[] = {
+        ".mkv", ".mp4", ".m2ts", ".mts", ".ts", ".m4v", ".avi", ".mov",
+        ".wmv", ".flv", ".webm", ".rmvb", ".rm", ".mpg", ".mpeg", ".vob",
+        ".3gp", ".ogv", ".divx", ".f4v",
+    };
+    const char *dot = strrchr(name, '.');
+    size_t i;
+
+    if (!dot)
+        return false;
+    for (i = 0; i < sizeof(exts) / sizeof(exts[0]); i++)
+        if (!strcasecmp(dot, exts[i]))
+            return true;
+    return false;
+}
+
+static void files_push(char ***arr, int *n, int *cap, const char *path)
+{
+    char *dup;
+
+    if (*n == *cap) {
+        int ncap = *cap ? *cap * 2 : 256;
+        char **grown = realloc(*arr, (size_t)ncap * sizeof(char *));
+        if (!grown)
+            return;
+        *arr = grown;
+        *cap = ncap;
+    }
+    dup = strdup(path);
+    if (dup)
+        (*arr)[(*n)++] = dup;
+}
+
+static void collect_files(const char *dir, char ***arr, int *n, int *cap,
+                          volatile bool *cancel)
+{
+    DIR *d;
+    struct dirent *ent;
+
+    if (cancel && *cancel)
+        return;
+
+    d = opendir(dir);
+    if (!d)
+        return;
+
+    while ((ent = readdir(d)) != NULL) {
+        char path[FP_PATH_MAX];
+        struct stat st;
+
+        if (cancel && *cancel)
+            break;
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
+            continue;
+        if (ent->d_name[0] == '.')
+            continue;                     /* 跳过隐藏目录与 .Trash */
+        if (snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name) >= (int)sizeof(path))
+            continue;
+        if (lstat(path, &st) != 0)
+            continue;
+
+        if (S_ISDIR(st.st_mode)) {
+            if (!strcmp(ent->d_name, "@eaDir") || !strcmp(ent->d_name, "#recycle"))
+                continue;
+            collect_files(path, arr, n, cap, cancel);
+        } else if (S_ISREG(st.st_mode) && media_ext_ok(ent->d_name)) {
+            files_push(arr, n, cap, path);
+        }
+    }
+    closedir(d);
+}
+
+static void fp_scan_progress(int64_t processed, int64_t total, void *ud)
+{
+    fp_scan *s = ud;
+
+    s->file_processed_ms = processed;
+    s->file_total_ms = total;
+}
+
+static void *fp_scan_thread(void *arg)
+{
+    fp_scan *s = arg;
+    char **files = NULL;
+    int nfiles = 0, cap = 0;
+    int i;
+
+    av_log(NULL, AV_LOG_INFO, "library scan %d start: dir=%s level=%d force=%d\n",
+           s->id, s->dir, s->level, s->force);
+
+    collect_files(s->dir, &files, &nfiles, &cap, &s->cancel);
+
+    pthread_mutex_lock(&g_lock);
+    s->total = nfiles;
+    pthread_mutex_unlock(&g_lock);
+
+    if (nfiles == 0) {
+        pthread_mutex_lock(&g_lock);
+        if (!s->error[0])
+            snprintf(s->error, sizeof(s->error), "no media files found");
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    for (i = 0; i < nfiles && !s->cancel; i++) {
+        FpRecord rec;
+        int rc;
+
+        pthread_mutex_lock(&g_lock);
+        snprintf(s->current, sizeof(s->current), "%s", files[i]);
+        s->file_processed_ms = 0;
+        s->file_total_ms = 0;
+        if (!s->force && fp_index_find_by_path(files[i]) >= 0) {
+            s->skipped++;
+            s->done++;
+            pthread_mutex_unlock(&g_lock);
+            continue;
+        }
+        pthread_mutex_unlock(&g_lock);
+
+        rc = fp_compute(files[i], s->level, &rec, &s->cancel,
+                        fp_scan_progress, s);
+        if (rc == 0) {
+            fp_index_append(&rec);
+            pthread_mutex_lock(&g_lock);
+            s->done++;
+            pthread_mutex_unlock(&g_lock);
+        } else {
+            pthread_mutex_lock(&g_lock);
+            s->failed++;
+            s->done++;
+            pthread_mutex_unlock(&g_lock);
+            av_log(NULL, AV_LOG_WARNING, "scan %d: %s 失败: %s\n",
+                   s->id, files[i], rec.error[0] ? rec.error : "unknown");
+        }
+    }
+
+    for (i = 0; i < nfiles; i++)
+        free(files[i]);
+    free(files);
+
+    pthread_mutex_lock(&g_lock);
+    s->finished_at = time(NULL);
+    s->file_processed_ms = 0;
+    s->file_total_ms = 0;
+    if (s->cancel)
+        s->state = TASK_CANCELED;
+    else
+        s->state = TASK_FINISHED;
+    pthread_mutex_unlock(&g_lock);
+
+    av_log(NULL, AV_LOG_INFO, "library scan %d end: total=%d done=%d failed=%d skipped=%d\n",
+           s->id, s->total, s->done, s->failed, s->skipped);
+    return NULL;
+}
 
 /* ---------------- 字符串缓冲，用于拼 JSON ---------------- */
 
@@ -425,6 +719,962 @@ static void reply_error(struct mg_connection *c, int code, const char *msg)
     reply_json(c, code, &sb);
 }
 
+/* ---------------- 指纹 / 媒体库接口 ---------------- */
+
+static void render_fp_job(str_buf *sb, fp_job *j, bool detail)
+{
+    sb_printf(sb, "{\"id\":%d,\"state\":\"%s\",\"level\":%d",
+              j->id, state_name(j->state), j->level);
+    sb_printf(sb, ",\"started_at\":%lld,\"finished_at\":%lld",
+              (long long)j->started_at, (long long)j->finished_at);
+    if (detail || j->state == TASK_FINISHED || j->state == TASK_FAILED) {
+        char *rec = NULL;
+        fp_record_to_json(&j->rec, &rec);
+        if (rec) {
+            sb_printf(sb, ",\"fingerprint\":%s", rec);
+            free(rec);
+        }
+        if (j->rec.error[0]) {
+            sb_printf(sb, ",\"error\":");
+            sb_json_str(sb, j->rec.error);
+        }
+    }
+    if (detail) {
+        sb_printf(sb, ",\"input\":");
+        sb_json_str(sb, j->input);
+    }
+    sb_printf(sb, "}");
+}
+
+static void render_fp_scan(str_buf *sb, fp_scan *s, bool detail)
+{
+    sb_printf(sb, "{\"id\":%d,\"state\":\"%s\",\"level\":%d,\"force\":%s",
+              s->id, state_name(s->state), s->level, s->force ? "true" : "false");
+    sb_printf(sb, ",\"total\":%d,\"done\":%d,\"failed\":%d,\"skipped\":%d",
+              s->total, s->done, s->failed, s->skipped);
+    if (s->file_total_ms > 0)
+        sb_printf(sb, ",\"file_progress\":%.3f",
+                  (double)s->file_processed_ms / (double)s->file_total_ms);
+    sb_printf(sb, ",\"started_at\":%lld,\"finished_at\":%lld",
+              (long long)s->started_at, (long long)s->finished_at);
+    if (detail) {
+        sb_printf(sb, ",\"dir\":");
+        sb_json_str(sb, s->dir);
+    }
+    sb_printf(sb, ",\"current\":");
+    sb_json_str(sb, s->current);
+    if (s->error[0]) {
+        sb_printf(sb, ",\"error\":");
+        sb_json_str(sb, s->error);
+    }
+    sb_printf(sb, "}");
+}
+
+static void handle_fp_create(struct mg_connection *c, struct mg_http_message *hm)
+{
+    char *input = mg_json_get_str(hm->body, "$.input");
+    fp_job *j = NULL;
+    str_buf sb;
+    int level;
+    int rc;
+
+    if (!input || !*input) {
+        reply_error(c, 400, "input is required");
+        goto out;
+    }
+    {
+        const char *input_err = validate_input(input);
+        if (input_err) {
+            reply_error(c, 400, input_err);
+            goto out;
+        }
+    }
+    level = (int)mg_json_get_long(hm->body, "$.level", FP_LEVEL_VISUAL);
+    if (level < FP_LEVEL_QUICK || level > FP_LEVEL_VISUAL)
+        level = FP_LEVEL_VISUAL;
+
+    j = calloc(1, sizeof(*j));
+    if (!j) {
+        reply_error(c, 500, "out of memory");
+        goto out;
+    }
+    j->input = strdup(input);
+    j->level = level;
+    if (!j->input) {
+        free(j);
+        reply_error(c, 500, "out of memory");
+        goto out;
+    }
+
+    pthread_mutex_lock(&g_lock);
+    if (g_fp_job_count >= MAX_FP_JOBS) {
+        pthread_mutex_unlock(&g_lock);
+        free(j->input);
+        free(j);
+        reply_error(c, 507, "too many fingerprint jobs");
+        goto out;
+    }
+    j->id = g_fp_next_id++;
+    j->state = TASK_RUNNING;
+    j->started_at = time(NULL);
+    j->next = g_fp_jobs;
+    g_fp_jobs = j;
+    g_fp_job_count++;
+    rc = pthread_create(&j->tid, NULL, fp_job_thread, j);
+    if (rc != 0) {
+        g_fp_jobs = j->next;
+        g_fp_job_count--;
+        pthread_mutex_unlock(&g_lock);
+        free(j->input);
+        free(j);
+        reply_error(c, 500, "could not create job thread");
+        goto out;
+    }
+    pthread_detach(j->tid);
+    pthread_mutex_unlock(&g_lock);
+
+    sb_init(&sb, 128);
+    sb_printf(&sb, "{\"id\":%d,\"state\":\"running\",\"level\":%d}", j->id, level);
+    reply_json(c, 202, &sb);
+    j = NULL;
+
+out:
+    free(input);
+}
+
+/* 无状态模式下的统一回应：不保存任何指纹，库级查询没有意义 */
+static void reply_stateless(struct mg_connection *c)
+{
+    reply_error(c, 410,
+                "stateless service: fingerprints are returned per request and "
+                "not stored; keep unique_key / dhash / ahash on the caller side "
+                "to compare");
+}
+
+/* 从任务表摘除并释放一条指纹任务（线程已 detach，完成态可直接回收） */
+static void drop_fp_job_locked(int id)
+{
+    fp_job *cur = g_fp_jobs, *prev = NULL;
+
+    while (cur) {
+        if (cur->id == id) {
+            if (prev)
+                prev->next = cur->next;
+            else
+                g_fp_jobs = cur->next;
+            g_fp_job_count--;
+            free(cur->input);
+            free(cur);
+            return;
+        }
+        prev = cur;
+        cur = cur->next;
+    }
+}
+
+/* ---------------- 无状态批量比对 ---------------- */
+
+#define MAX_CMP_JOBS    4
+#define MAX_CMP_INPUTS  32
+
+typedef struct cmp_job {
+    struct cmp_job *next;
+    int id;
+    int level;
+    int state;
+    int total, done, failed;
+    char **inputs;
+    FpRecord *recs;
+    time_t started_at, finished_at;
+    volatile bool cancel;
+    pthread_t tid;
+} cmp_job;
+
+static cmp_job *g_cmp_jobs = NULL;
+static int g_cmp_job_count = 0;
+static int g_cmp_next_id = 1;
+
+static cmp_job *find_cmp_job_locked(int id)
+{
+    cmp_job *j;
+
+    for (j = g_cmp_jobs; j; j = j->next)
+        if (j->id == id)
+            return j;
+    return NULL;
+}
+
+static void drop_cmp_job_locked(int id)
+{
+    cmp_job *cur = g_cmp_jobs, *prev = NULL;
+    int i;
+
+    while (cur) {
+        if (cur->id == id) {
+            if (prev)
+                prev->next = cur->next;
+            else
+                g_cmp_jobs = cur->next;
+            g_cmp_job_count--;
+            for (i = 0; i < cur->total; i++)
+                free(cur->inputs[i]);
+            free(cur->inputs);
+            free(cur->recs);
+            free(cur);
+            return;
+        }
+        prev = cur;
+        cur = cur->next;
+    }
+}
+
+static void *cmp_job_thread(void *arg)
+{
+    cmp_job *j = arg;
+    int i;
+
+    av_log(NULL, AV_LOG_INFO, "compare job %d start: %d inputs level=%d\n",
+           j->id, j->total, j->level);
+
+    for (i = 0; i < j->total; i++) {
+        int rc;
+
+        if (j->cancel)
+            break;
+        rc = fp_compute(j->inputs[i], j->level, &j->recs[i], &j->cancel,
+                        NULL, NULL);
+        pthread_mutex_lock(&g_lock);
+        j->done++;
+        if (rc != 0)
+            j->failed++;
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    pthread_mutex_lock(&g_lock);
+    j->finished_at = time(NULL);
+    j->state = j->cancel ? TASK_CANCELED : TASK_FINISHED;
+    pthread_mutex_unlock(&g_lock);
+
+    av_log(NULL, AV_LOG_INFO, "compare job %d end: done=%d failed=%d\n",
+           j->id, j->done, j->failed);
+    return NULL;
+}
+
+static void handle_fp_list(struct mg_connection *c)
+{
+    str_buf sb;
+    fp_job *j;
+    bool first = true;
+
+    sb_init(&sb, 1024);
+    pthread_mutex_lock(&g_lock);
+    sb_printf(&sb, "{\"count\":%d,\"jobs\":[", g_fp_job_count);
+    for (j = g_fp_jobs; j; j = j->next) {
+        if (!first)
+            sb_printf(&sb, ",");
+        render_fp_job(&sb, j, false);
+        first = false;
+    }
+    sb_printf(&sb, "]}");
+    pthread_mutex_unlock(&g_lock);
+    reply_json(c, 200, &sb);
+}
+
+static void handle_fp_get(struct mg_connection *c, int id)
+{
+    str_buf sb;
+    fp_job *j;
+    bool found = false, done = false;
+
+    sb_init(&sb, 1024);
+    pthread_mutex_lock(&g_lock);
+    j = find_fp_job_locked(id);
+    if (j) {
+        render_fp_job(&sb, j, true);
+        found = true;
+        done = (j->state != TASK_RUNNING && j->state != TASK_CANCELING);
+        /* 无状态：结果取出后立即释放，服务端不再保留任何指纹 */
+        if (done && g_stateless)
+            drop_fp_job_locked(id);
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (found) {
+        reply_json(c, 200, &sb);
+    } else {
+        free(sb.buf);
+        reply_error(c, 404, "fingerprint job not found");
+    }
+}
+
+static void handle_fp_cancel(struct mg_connection *c, int id)
+{
+    str_buf sb;
+    fp_job *j;
+    bool found = false;
+
+    sb_init(&sb, 128);
+    pthread_mutex_lock(&g_lock);
+    j = find_fp_job_locked(id);
+    if (j) {
+        if (j->state == TASK_RUNNING) {
+            j->state = TASK_CANCELING;
+            j->cancel = true;
+        }
+        sb_printf(&sb, "{\"id\":%d,\"state\":\"%s\"}", id, state_name(j->state));
+        found = true;
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (found)
+        reply_json(c, 202, &sb);
+    else {
+        free(sb.buf);
+        reply_error(c, 404, "fingerprint job not found");
+    }
+}
+
+/* 解析 {"key":["a","b",...]} 形式的字符串数组。
+ * mongoose 自带的 JSON path 不支持数组下标，这里自己扫一遍。 */
+static int parse_string_array(const char *body, const char *key,
+                              char **items, int max)
+{
+    const char *p;
+    int n = 0;
+
+    if (!body || !key)
+        return 0;
+    p = strstr(body, key);
+    if (!p)
+        return 0;
+    p = strchr(p, '[');
+    if (!p)
+        return 0;
+    p++;
+
+    while (*p && *p != ']' && n < max) {
+        char *dst;
+        size_t len = 0;
+
+        if (*p != '"') {
+            p++;
+            continue;
+        }
+        p++;
+        dst = malloc(strlen(p) + 1);
+        if (!dst)
+            break;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) {
+                p++;
+                switch (*p) {
+                case 'n': dst[len++] = '\n'; break;
+                case 'r': dst[len++] = '\r'; break;
+                case 't': dst[len++] = '\t'; break;
+                default:  dst[len++] = *p;   break;   /* \" \\ \/ */
+                }
+            } else {
+                dst[len++] = *p;
+            }
+            p++;
+        }
+        dst[len] = '\0';
+        items[n++] = dst;
+        if (*p == '"')
+            p++;
+    }
+    return n;
+}
+
+static void handle_cmp_create(struct mg_connection *c, struct mg_http_message *hm)
+{
+    cmp_job *j = NULL;
+    str_buf sb;
+    char *body = NULL;
+    int level = (int)mg_json_get_long(hm->body, "$.level", FP_LEVEL_VISUAL);
+    int n = 0, i, rc;
+
+    if (level < FP_LEVEL_QUICK || level > FP_LEVEL_VISUAL)
+        level = FP_LEVEL_VISUAL;
+
+    j = calloc(1, sizeof(*j));
+    if (!j) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    j->inputs = calloc(MAX_CMP_INPUTS, sizeof(char *));
+    j->recs = calloc(MAX_CMP_INPUTS, sizeof(FpRecord));
+    if (!j->inputs || !j->recs) {
+        reply_error(c, 500, "out of memory");
+        goto fail;
+    }
+
+    body = malloc(hm->body.len + 1);
+    if (!body) {
+        reply_error(c, 500, "out of memory");
+        goto fail;
+    }
+    memcpy(body, hm->body.buf, hm->body.len);
+    body[hm->body.len] = '\0';
+
+    n = parse_string_array(body, "\"inputs\"", j->inputs, MAX_CMP_INPUTS);
+    j->total = n;
+    j->level = level;
+    if (n == 0) {
+        reply_error(c, 400, "inputs is required");
+        goto fail;
+    }
+    for (i = 0; i < n; i++) {
+        if (!*j->inputs[i] || validate_input(j->inputs[i])) {
+            reply_error(c, 400, "invalid input in inputs[]");
+            goto fail;
+        }
+    }
+
+    pthread_mutex_lock(&g_lock);
+    if (g_cmp_job_count >= MAX_CMP_JOBS) {
+        pthread_mutex_unlock(&g_lock);
+        reply_error(c, 507, "too many compare jobs");
+        goto fail;
+    }
+    j->id = g_cmp_next_id++;
+    j->state = TASK_RUNNING;
+    j->started_at = time(NULL);
+    j->next = g_cmp_jobs;
+    g_cmp_jobs = j;
+    g_cmp_job_count++;
+    rc = pthread_create(&j->tid, NULL, cmp_job_thread, j);
+    if (rc != 0) {
+        g_cmp_jobs = j->next;
+        g_cmp_job_count--;
+        pthread_mutex_unlock(&g_lock);
+        reply_error(c, 500, "could not create compare thread");
+        goto fail;
+    }
+    pthread_detach(j->tid);
+    pthread_mutex_unlock(&g_lock);
+
+    sb_init(&sb, 128);
+    sb_printf(&sb, "{\"id\":%d,\"state\":\"running\",\"total\":%d,\"level\":%d}",
+              j->id, j->total, j->level);
+    reply_json(c, 202, &sb);
+    free(body);
+    return;
+
+fail:
+    free(body);
+    if (j) {
+        for (i = 0; i < j->total; i++)
+            free(j->inputs[i]);
+        free(j->inputs);
+        free(j->recs);
+        free(j);
+    }
+}
+
+static void handle_cmp_get(struct mg_connection *c, int id)
+{
+    str_buf sb;
+    cmp_job *j;
+    bool found = false, done = false;
+    int i;
+
+    sb_init(&sb, 4096);
+    pthread_mutex_lock(&g_lock);
+    j = find_cmp_job_locked(id);
+    if (j) {
+        found = true;
+        done = (j->state != TASK_RUNNING && j->state != TASK_CANCELING);
+        sb_printf(&sb,
+                  "{\"id\":%d,\"state\":\"%s\",\"total\":%d,\"done\":%d,"
+                  "\"failed\":%d,\"items\":[",
+                  j->id, state_name(j->state), j->total, j->done, j->failed);
+        for (i = 0; i < j->total; i++) {
+            char *line = NULL;
+
+            fp_record_to_json(&j->recs[i], &line);
+            if (!line)
+                continue;
+            if (i)
+                sb_printf(&sb, ",");
+            sb_printf(&sb, "%s", line);
+            free(line);
+        }
+        sb_printf(&sb, "]}");
+        /* 无状态：取走即释放 */
+        if (done)
+            drop_cmp_job_locked(id);
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (found) {
+        reply_json(c, 200, &sb);
+    } else {
+        free(sb.buf);
+        reply_error(c, 404, "compare job not found");
+    }
+}
+
+static void handle_cmp_cancel(struct mg_connection *c, int id)
+{
+    str_buf sb;
+    cmp_job *j;
+    bool found = false;
+
+    sb_init(&sb, 64);
+    pthread_mutex_lock(&g_lock);
+    j = find_cmp_job_locked(id);
+    if (j) {
+        if (j->state == TASK_RUNNING) {
+            j->state = TASK_CANCELING;
+            j->cancel = true;
+        }
+        sb_printf(&sb, "{\"id\":%d,\"state\":\"%s\"}", id, state_name(j->state));
+        found = true;
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (found)
+        reply_json(c, 202, &sb);
+    else {
+        free(sb.buf);
+        reply_error(c, 404, "compare job not found");
+    }
+}
+
+static void handle_scan_create(struct mg_connection *c, struct mg_http_message *hm)
+{
+    char *dir = mg_json_get_str(hm->body, "$.dir");
+    fp_scan *s = NULL;
+    struct stat st;
+    str_buf sb;
+    int level;
+    int rc;
+
+    if (!dir || !*dir) {
+        reply_error(c, 400, "dir is required");
+        goto out;
+    }
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        reply_error(c, 400, "dir is not a readable directory");
+        goto out;
+    }
+    level = (int)mg_json_get_long(hm->body, "$.level", FP_LEVEL_VISUAL);
+    if (level < FP_LEVEL_QUICK || level > FP_LEVEL_VISUAL)
+        level = FP_LEVEL_VISUAL;
+
+    s = calloc(1, sizeof(*s));
+    if (!s) {
+        reply_error(c, 500, "out of memory");
+        goto out;
+    }
+    s->dir = strdup(dir);
+    if (!s->dir) {
+        free(s);
+        reply_error(c, 500, "out of memory");
+        goto out;
+    }
+    s->level = level;
+    mg_json_get_bool(hm->body, "$.force", &s->force);
+
+    pthread_mutex_lock(&g_lock);
+    if (g_fp_scan_count >= MAX_FP_SCANS || has_running_scan_locked()) {
+        pthread_mutex_unlock(&g_lock);
+        free(s->dir);
+        free(s);
+        reply_error(c, 409, "another library scan is already running");
+        goto out;
+    }
+    s->id = g_fp_next_scan_id++;
+    s->state = TASK_RUNNING;
+    s->started_at = time(NULL);
+    s->next = g_fp_scans;
+    g_fp_scans = s;
+    g_fp_scan_count++;
+    rc = pthread_create(&s->tid, NULL, fp_scan_thread, s);
+    if (rc != 0) {
+        g_fp_scans = s->next;
+        g_fp_scan_count--;
+        pthread_mutex_unlock(&g_lock);
+        free(s->dir);
+        free(s);
+        reply_error(c, 500, "could not create scan thread");
+        goto out;
+    }
+    pthread_detach(s->tid);
+    pthread_mutex_unlock(&g_lock);
+
+    sb_init(&sb, 128);
+    sb_printf(&sb, "{\"id\":%d,\"state\":\"running\",\"level\":%d}", s->id, level);
+    reply_json(c, 202, &sb);
+    s = NULL;
+
+out:
+    free(dir);
+}
+
+static void handle_scan_list(struct mg_connection *c)
+{
+    str_buf sb;
+    fp_scan *s;
+    bool first = true;
+
+    sb_init(&sb, 1024);
+    pthread_mutex_lock(&g_lock);
+    sb_printf(&sb, "{\"count\":%d,\"scans\":[", g_fp_scan_count);
+    for (s = g_fp_scans; s; s = s->next) {
+        if (!first)
+            sb_printf(&sb, ",");
+        render_fp_scan(&sb, s, false);
+        first = false;
+    }
+    sb_printf(&sb, "]}");
+    pthread_mutex_unlock(&g_lock);
+    reply_json(c, 200, &sb);
+}
+
+static void handle_scan_get(struct mg_connection *c, int id)
+{
+    str_buf sb;
+    fp_scan *s;
+    bool found = false;
+
+    sb_init(&sb, 1024);
+    pthread_mutex_lock(&g_lock);
+    s = find_fp_scan_locked(id);
+    if (s) {
+        render_fp_scan(&sb, s, true);
+        found = true;
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (found) {
+        reply_json(c, 200, &sb);
+    } else {
+        free(sb.buf);
+        reply_error(c, 404, "scan not found");
+    }
+}
+
+static void handle_scan_cancel(struct mg_connection *c, int id)
+{
+    str_buf sb;
+    fp_scan *s;
+    bool found = false;
+
+    sb_init(&sb, 128);
+    pthread_mutex_lock(&g_lock);
+    s = find_fp_scan_locked(id);
+    if (s) {
+        s->cancel = true;
+        if (s->state == TASK_RUNNING)
+            s->state = TASK_CANCELING;
+        sb_printf(&sb, "{\"id\":%d,\"state\":\"%s\"}", id, state_name(s->state));
+        found = true;
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (found)
+        reply_json(c, 202, &sb);
+    else {
+        free(sb.buf);
+        reply_error(c, 404, "scan not found");
+    }
+}
+
+/* ---- 库内检索：条目、统计、重复组、单点查询 ---- */
+
+static void render_item(str_buf *sb, const FpRecord *r)
+{
+    sb_printf(sb, "{\"path\":");
+    sb_json_str(sb, r->path);
+    sb_printf(sb, ",\"size\":%lld,\"level\":%d", (long long)r->size, r->level);
+    sb_printf(sb, ",\"unique_key\":");
+    sb_json_str(sb, r->unique_key);
+    sb_printf(sb, ",\"quick_hash\":");
+    sb_json_str(sb, r->quick_hash);
+    sb_printf(sb, ",\"duration_ms\":%lld", (long long)r->duration_ms);
+    sb_printf(sb, ",\"vcodec\":");
+    sb_json_str(sb, r->vcodec);
+    sb_printf(sb, ",\"acodec\":");
+    sb_json_str(sb, r->acodec);
+    sb_printf(sb, ",\"width\":%d,\"height\":%d,\"fps\":%.3f",
+              r->width, r->height, r->fps);
+    sb_printf(sb, ",\"phash_n\":%d,\"elapsed_ms\":%lld",
+              r->phash_n, (long long)r->elapsed_ms);
+    if (r->error[0]) {
+        sb_printf(sb, ",\"error\":");
+        sb_json_str(sb, r->error);
+    }
+    sb_printf(sb, "}");
+}
+
+static void handle_items(struct mg_connection *c, struct mg_http_message *hm)
+{
+    char offbuf[32] = "0", limbuf[32] = "50";
+    int offset, limit, i, n, emitted = 0;
+    str_buf sb;
+
+    mg_http_get_var(&hm->query, "offset", offbuf, sizeof(offbuf));
+    mg_http_get_var(&hm->query, "limit", limbuf, sizeof(limbuf));
+    offset = atoi(offbuf);
+    limit = atoi(limbuf);
+    if (offset < 0)
+        offset = 0;
+    if (limit <= 0 || limit > 500)
+        limit = 50;
+
+    sb_init(&sb, 4096);
+    fp_index_lock();
+    n = fp_index_count();
+    sb_printf(&sb, "{\"total\":%d,\"offset\":%d,\"limit\":%d,\"items\":[",
+              n, offset, limit);
+    for (i = offset; i < n && emitted < limit; i++, emitted++) {
+        const FpRecord *r = fp_index_get(i);
+        if (emitted)
+            sb_printf(&sb, ",");
+        render_item(&sb, r);
+    }
+    sb_printf(&sb, "]}");
+    fp_index_unlock();
+    reply_json(c, 200, &sb);
+}
+
+static int fp_uf_find(int *parent, int x)
+{
+    while (parent[x] != x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    return x;
+}
+
+static void fp_uf_union(int *parent, int a, int b)
+{
+    a = fp_uf_find(parent, a);
+    b = fp_uf_find(parent, b);
+    if (a != b)
+        parent[b] = a;
+}
+
+typedef enum { GRP_QUICK = 0, GRP_STREAM = 1, GRP_VISUAL = 2 } grp_kind;
+
+/* 输出某一类重复组，返回组数 */
+static int emit_duplicate_groups(str_buf *sb, grp_kind kind, int n, bool *printed)
+{
+    int *parent = malloc((size_t)n * sizeof(int));
+    int groups = 0, i, j;
+    bool first_group = true;
+
+    if (!parent || n <= 0) {
+        free(parent);
+        sb_printf(sb, "[]");
+        return 0;
+    }
+    for (i = 0; i < n; i++)
+        parent[i] = i;
+
+    for (i = 0; i < n; i++) {
+        const FpRecord *a = fp_index_get(i);
+        if (printed[i] || a->size < g_dup_min_size)
+            continue;
+        for (j = i + 1; j < n; j++) {
+            const FpRecord *b = fp_index_get(j);
+            if (printed[j] || b->size < g_dup_min_size)
+                continue;
+            if (kind == GRP_QUICK && a->quick_hash[0] &&
+                !strcmp(a->quick_hash, b->quick_hash))
+                fp_uf_union(parent, i, j);
+            else if (kind == GRP_STREAM && a->unique_key[0] &&
+                     !strcmp(a->unique_key, b->unique_key))
+                fp_uf_union(parent, i, j);
+            else if (kind == GRP_VISUAL && fp_visual_match(a, b))
+                fp_uf_union(parent, i, j);
+        }
+    }
+
+    sb_printf(sb, "[");
+    for (i = 0; i < n; i++) {
+        int count = 0;
+        if (printed[i] || fp_uf_find(parent, i) != i)
+            continue;
+        for (j = i; j < n; j++)
+            if (!printed[j] && fp_uf_find(parent, j) == i)
+                count++;
+        if (count < 2)
+            continue;
+
+        if (!first_group)
+            sb_printf(sb, ",");
+        first_group = false;
+        groups++;
+
+        sb_printf(sb, "{\"count\":%d,\"files\":[", count);
+        {
+            bool first_file = true;
+            for (j = i; j < n; j++) {
+                const FpRecord *r;
+                if (printed[j] || fp_uf_find(parent, j) != i)
+                    continue;
+                r = fp_index_get(j);
+                if (!first_file)
+                    sb_printf(sb, ",");
+                first_file = false;
+                sb_printf(sb, "{\"path\":");
+                sb_json_str(sb, r->path);
+                sb_printf(sb, ",\"size\":%lld,\"level\":%d}",
+                          (long long)r->size, r->level);
+                printed[j] = true;
+            }
+        }
+        sb_printf(sb, "]}");
+    }
+    sb_printf(sb, "]");
+
+    free(parent);
+    return groups;
+}
+
+static void handle_duplicates(struct mg_connection *c)
+{
+    str_buf sb;
+    int n;
+    bool *printed;
+    int gq, gs, gv;
+
+    sb_init(&sb, 4096);
+    fp_index_lock();
+    n = fp_index_count();
+
+    sb_printf(&sb, "{\"items\":%d,\"quick_groups\":", n);
+    printed = calloc((size_t)(n > 0 ? n : 1), sizeof(bool));
+    gq = emit_duplicate_groups(&sb, GRP_QUICK, n, printed);
+    free(printed);
+
+    sb_printf(&sb, ",\"stream_groups\":");
+    printed = calloc((size_t)(n > 0 ? n : 1), sizeof(bool));
+    gs = emit_duplicate_groups(&sb, GRP_STREAM, n, printed);
+    free(printed);
+
+    sb_printf(&sb, ",\"visual_groups\":");
+    printed = calloc((size_t)(n > 0 ? n : 1), sizeof(bool));
+    gv = emit_duplicate_groups(&sb, GRP_VISUAL, n, printed);
+    free(printed);
+
+    sb_printf(&sb, ",\"summary\":{\"quick\":%d,\"stream\":%d,\"visual\":%d}}",
+              gq, gs, gv);
+    fp_index_unlock();
+    reply_json(c, 200, &sb);
+}
+
+static void handle_stats(struct mg_connection *c)
+{
+    str_buf sb;
+    int i, n, l1 = 0, l2 = 0, l3 = 0;
+    int64_t total_size = 0;
+    int dup_quick = 0, dup_stream = 0;
+
+    sb_init(&sb, 512);
+    fp_index_lock();
+    n = fp_index_count();
+    for (i = 0; i < n; i++) {
+        const FpRecord *r = fp_index_get(i);
+        total_size += r->size;
+        if (r->level >= FP_LEVEL_VISUAL)
+            l3++;
+        else if (r->level >= FP_LEVEL_STREAM)
+            l2++;
+        else if (r->level >= FP_LEVEL_QUICK)
+            l1++;
+    }
+    /* 冗余副本数 = 每个重复组内除首份之外的条目数（组内每份额外计 1 次），
+     * 比按重复对计数更贴近"删掉这些能省多少"的语义。 */
+    for (i = 0; i < n; i++) {
+        const FpRecord *a = fp_index_get(i);
+        bool seen_q = false, seen_s = false;
+        int j;
+
+        if (a->size < g_dup_min_size)
+            continue;
+        for (j = 0; j < i && !(seen_q && seen_s); j++) {
+            const FpRecord *b = fp_index_get(j);
+
+            if (b->size < g_dup_min_size)
+                continue;
+            if (!seen_q && a->quick_hash[0] &&
+                !strcmp(a->quick_hash, b->quick_hash)) {
+                dup_quick++;
+                seen_q = true;
+            }
+            if (!seen_s && a->unique_key[0] &&
+                !strcmp(a->unique_key, b->unique_key)) {
+                dup_stream++;
+                seen_s = true;
+            }
+        }
+    }
+    sb_printf(&sb,
+              "{\"items\":%d,\"by_level\":{\"1\":%d,\"2\":%d,\"3\":%d},"
+              "\"total_size\":%" PRId64 ",\"redundant_copies\":{\"quick\":%d,\"stream\":%d}}",
+              n, l1, l2, l3, total_size, dup_quick, dup_stream);
+    fp_index_unlock();
+    reply_json(c, 200, &sb);
+}
+
+static void handle_lookup(struct mg_connection *c, struct mg_http_message *hm)
+{
+    char path[FP_PATH_MAX] = {0};
+    str_buf sb;
+    int idx, i, n;
+    bool found = false;
+
+    mg_http_get_var(&hm->query, "path", path, sizeof(path));
+    if (!path[0]) {
+        reply_error(c, 400, "path is required");
+        return;
+    }
+
+    sb_init(&sb, 2048);
+    fp_index_lock();
+    n = fp_index_count();
+    idx = fp_index_find_by_path(path);
+    if (idx >= 0) {
+        const FpRecord *r = fp_index_get(idx);
+        sb_printf(&sb, "{\"found\":true,\"item\":");
+        render_item(&sb, r);
+        sb_printf(&sb, ",\"copies\":[");
+        {
+            bool first = true;
+            for (i = 0; i < n; i++) {
+                const FpRecord *o = fp_index_get(i);
+                if (i == idx)
+                    continue;
+                if ((r->quick_hash[0] && !strcmp(r->quick_hash, o->quick_hash)) ||
+                    (r->unique_key[0] && !strcmp(r->unique_key, o->unique_key)) ||
+                    fp_visual_match(r, o)) {
+                    if (!first)
+                        sb_printf(&sb, ",");
+                    first = false;
+                    sb_printf(&sb, "{\"path\":");
+                    sb_json_str(&sb, o->path);
+                    sb_printf(&sb, ",\"size\":%lld,\"level\":%d}",
+                              (long long)o->size, o->level);
+                }
+            }
+        }
+        sb_printf(&sb, "]}");
+        found = true;
+    }
+    fp_index_unlock();
+
+    if (found)
+        reply_json(c, 200, &sb);
+    else {
+        free(sb.buf);
+        reply_error(c, 404, "path not in fingerprint index");
+    }
+}
+
 static void handle_create(struct mg_connection *c, struct mg_http_message *hm)
 {
     char *input = mg_json_get_str(hm->body, "$.input");
@@ -641,6 +1891,133 @@ static void http_fn(struct mg_connection *c, int ev, void *ev_data)
         return;
     }
 
+    /* 批量比对必须排在 /api/v1/fingerprints/# 之前 */
+    if (mg_match(hm->uri, mg_str("/api/v1/fingerprints/compare/#"), caps)) {
+        int cid = parse_id(caps[0]);
+
+        if (mg_match(hm->method, mg_str("GET"), NULL))
+            handle_cmp_get(c, cid);
+        else if (mg_match(hm->method, mg_str("DELETE"), NULL) ||
+                 mg_match(hm->method, mg_str("POST"), NULL))
+            handle_cmp_cancel(c, cid);
+        else
+            reply_error(c, 405, "method not allowed");
+        return;
+    }
+
+    if (mg_match(hm->uri, mg_str("/api/v1/fingerprints/compare"), NULL)) {
+        if (mg_match(hm->method, mg_str("POST"), NULL))
+            handle_cmp_create(c, hm);
+        else
+            reply_error(c, 405, "method not allowed");
+        return;
+    }
+
+    if (mg_match(hm->uri, mg_str("/api/v1/fingerprints/#/cancel"), caps)) {
+        if (!mg_match(hm->method, mg_str("POST"), NULL)) {
+            reply_error(c, 405, "method not allowed");
+            return;
+        }
+        handle_fp_cancel(c, parse_id(caps[0]));
+        return;
+    }
+
+    if (mg_match(hm->uri, mg_str("/api/v1/fingerprints/#"), caps)) {
+        int id = parse_id(caps[0]);
+        if (mg_match(hm->method, mg_str("GET"), NULL))
+            handle_fp_get(c, id);
+        else if (mg_match(hm->method, mg_str("DELETE"), NULL) ||
+                 mg_match(hm->method, mg_str("POST"), NULL))
+            handle_fp_cancel(c, id);
+        else
+            reply_error(c, 405, "method not allowed");
+        return;
+    }
+
+    if (mg_match(hm->uri, mg_str("/api/v1/fingerprints"), NULL)) {
+        if (mg_match(hm->method, mg_str("POST"), NULL))
+            handle_fp_create(c, hm);
+        else if (mg_match(hm->method, mg_str("GET"), NULL))
+            handle_fp_list(c);
+        else
+            reply_error(c, 405, "method not allowed");
+        return;
+    }
+
+    /* 无状态模式：library/* 依赖累积索引，直接说明不支持 */
+    if (g_stateless && hm->uri.len >= 15 &&
+        !strncmp(hm->uri.buf, "/api/v1/library", 15)) {
+        reply_stateless(c);
+        return;
+    }
+
+    if (mg_match(hm->uri, mg_str("/api/v1/library/scan/#/cancel"), caps)) {
+        if (!mg_match(hm->method, mg_str("POST"), NULL)) {
+            reply_error(c, 405, "method not allowed");
+            return;
+        }
+        handle_scan_cancel(c, parse_id(caps[0]));
+        return;
+    }
+
+    if (mg_match(hm->uri, mg_str("/api/v1/library/scan/#"), caps)) {
+        int id = parse_id(caps[0]);
+        if (mg_match(hm->method, mg_str("GET"), NULL))
+            handle_scan_get(c, id);
+        else if (mg_match(hm->method, mg_str("DELETE"), NULL) ||
+                 mg_match(hm->method, mg_str("POST"), NULL))
+            handle_scan_cancel(c, id);
+        else
+            reply_error(c, 405, "method not allowed");
+        return;
+    }
+
+    if (mg_match(hm->uri, mg_str("/api/v1/library/scan"), NULL)) {
+        if (mg_match(hm->method, mg_str("POST"), NULL))
+            handle_scan_create(c, hm);
+        else if (mg_match(hm->method, mg_str("GET"), NULL))
+            handle_scan_list(c);
+        else
+            reply_error(c, 405, "method not allowed");
+        return;
+    }
+
+    if (mg_match(hm->uri, mg_str("/api/v1/library/items"), NULL)) {
+        if (mg_match(hm->method, mg_str("GET"), NULL)) {
+            handle_items(c, hm);
+        } else {
+            reply_error(c, 405, "method not allowed");
+        }
+        return;
+    }
+
+    if (mg_match(hm->uri, mg_str("/api/v1/library/duplicates"), NULL)) {
+        if (mg_match(hm->method, mg_str("GET"), NULL)) {
+            handle_duplicates(c);
+        } else {
+            reply_error(c, 405, "method not allowed");
+        }
+        return;
+    }
+
+    if (mg_match(hm->uri, mg_str("/api/v1/library/stats"), NULL)) {
+        if (mg_match(hm->method, mg_str("GET"), NULL)) {
+            handle_stats(c);
+        } else {
+            reply_error(c, 405, "method not allowed");
+        }
+        return;
+    }
+
+    if (mg_match(hm->uri, mg_str("/api/v1/library/lookup"), NULL)) {
+        if (mg_match(hm->method, mg_str("GET"), NULL)) {
+            handle_lookup(c, hm);
+        } else {
+            reply_error(c, 405, "method not allowed");
+        }
+        return;
+    }
+
     if (mg_match(hm->uri, mg_str("/api/v1/tasks/#/cancel"), caps)) {
         if (!mg_match(hm->method, mg_str("POST"), NULL)) {
             reply_error(c, 405, "method not allowed");
@@ -707,8 +2084,21 @@ static void print_usage(int level, const char *prog)
             "  GET    /api/v1/tasks               任务列表\n"
             "  GET    /api/v1/tasks/{id}          任务详情与推流进度\n"
             "  POST   /api/v1/tasks/{id}/cancel   取消任务\n"
-            "  DELETE /api/v1/tasks/{id}          取消任务\n",
-            prog, AVLAOFLCH_VERSION, DEFAULT_PORT);
+            "  DELETE /api/v1/tasks/{id}          取消任务\n"
+            "\n"
+            "指纹与媒体库:\n"
+            "  POST   /api/v1/fingerprints        单文件指纹(JSON: input 必填, level 1~3)\n"
+            "  GET    /api/v1/fingerprints/{id}   取结果；取完即释放，服务端不留任何指纹\n"
+            "  POST   /api/v1/fingerprints/compare  批量比对(JSON: inputs 数组, level)\n"
+            "  GET    /api/v1/fingerprints/compare/{id}  取批量结果；取完即释放\n"
+            "\n"
+            "  library/* 仅在启动时给 --index <文件> 才可用；默认无状态模式一律 410\n"
+            "\n"
+            "  --index PATH               指纹索引文件；默认 :memory: 无状态，只按需计算返回\n"
+            "  --dup-min-size MB          去重忽略小于该体积的文件，默认 %d MB\n"
+            "  --l2-sample-ms MS          L2 每段采样时长（3 段），0 为全量逐包，默认 15000\n",
+            prog, AVLAOFLCH_VERSION, DEFAULT_PORT,
+            (int)(g_dup_min_size / (1024 * 1024)));
 }
 
 int main(int argc, char **argv)
@@ -716,6 +2106,10 @@ int main(int argc, char **argv)
     int port = DEFAULT_PORT;
     struct mg_mgr mgr;
     char url[64];
+    int64_t l2_sample_ms = 15000;   /* L2 每段采样时长，0 表示全量逐包 */
+
+    /* 输入统一是 http(s) 视频源，指纹与推流都依赖网络协议栈 */
+    avformat_network_init();
 
     for (int i = 1; i < argc; i++) {
         if ((!strcmp(argv[i], "-p") || !strcmp(argv[i], "--port")) && i + 1 < argc) {
@@ -732,6 +2126,14 @@ int main(int argc, char **argv)
             g_s3.session_token = argv[++i];
         } else if (!strcmp(argv[i], "--s3-insecure")) {
             g_s3.insecure = true;
+        } else if (!strcmp(argv[i], "--index") && i + 1 < argc) {
+            snprintf(g_index_path, sizeof(g_index_path), "%s", argv[++i]);
+            /* 显式给索引文件时才恢复累积索引与去重查询 */
+            g_stateless = !strcmp(g_index_path, ":memory:");
+        } else if (!strcmp(argv[i], "--dup-min-size") && i + 1 < argc) {
+            g_dup_min_size = (int64_t)atoll(argv[++i]) * 1024 * 1024;
+        } else if (!strcmp(argv[i], "--l2-sample-ms") && i + 1 < argc) {
+            l2_sample_ms = atoll(argv[++i]);
         } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
             print_usage(AV_LOG_INFO, argv[0]);
             return 0;
@@ -740,6 +2142,8 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    fp_set_stream_sample(l2_sample_ms, 3);
+
     if (port <= 0 || port > 65535) {
         av_log(NULL, AV_LOG_ERROR, "invalid port: %d\n", port);
         return 1;
@@ -748,6 +2152,17 @@ int main(int argc, char **argv)
     av_log_set_level(AV_LOG_INFO);
     mg_log_set_fn(mongoose_log_to_avlog, NULL);
     g_started_at = time(NULL);
+
+    if (!g_stateless && strcmp(g_index_path, ":memory:") != 0) {
+        ensure_parent_dir(g_index_path);
+        if (fp_index_init(g_index_path) < 0) {
+            av_log(NULL, AV_LOG_WARNING, "指纹索引不可写，改为无状态模式\n");
+            g_stateless = true;
+            fp_index_init(":memory:");
+        }
+    } else {
+        fp_index_init(":memory:");
+    }
 
     snprintf(url, sizeof(url), "http://0.0.0.0:%d", port);
     mg_mgr_init(&mgr);
