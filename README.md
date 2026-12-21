@@ -8,7 +8,8 @@ c-ffmpeg 是基于 FFmpeg 封装的流处理函数库，用于给 Go、Java 等�
 - 支持 NVIDIA CUDA 硬解/硬编（`if_hw=true`），也支持纯 CPU 编解码（`if_hw=false`）；
 - 音频、视频分别在线程中解码/编码/推流，互不阻塞；
 - 支持播放控制：快进、快退、暂停、继续、取消；
-- 提供 REST 服务：推流任务，以及**无状态**的三层视频指纹生成与批量比对。
+- 支持任务内热切换（`hot_switch:true`，独立监督线程/代管线）：运行中切换音轨、外挂/内嵌字幕、Logo 显示与替换，并从旧进度关键帧续播；普通任务仍走原管线，不受影响；
+- 提供 REST 服务：推流任务、任务热切换，以及**无状态**的三层视频指纹生成与批量比对。
 
 ## 目录结构
 
@@ -21,7 +22,8 @@ c-ffmpeg 是基于 FFmpeg 封装的流处理函数库，用于给 Go、Java 等�
 | `avlaoflch/push_stream_cuda_thread_m.c` | `PushStreamCudaThread` 可执行文件入口 |
 | `avlaoflch/push_stream_thread_m.c` | `PushStreamThread` 可执行文件入口 |
 | `avlaoflch/push_stream_main.c` | `PushStream` 统一入口，`-c/--cuda` 切换硬件加速 |
-| `avlaoflch/push_stream_server.c` | `PushStreamServer` 入口：基于 Mongoose 的 REST 服务（推流 + 无状态指纹） |
+| `avlaoflch/push_stream_server.c` | `PushStreamServer` 入口：基于 Mongoose 的 REST 服务（推流 + 热切换 + 无状态指纹） |
+| `avlaoflch/hot_switch.c/.h` | 热切换监督线程与代管线实现（`hot_switch:true` 任务专用，与旧推流路径隔离） |
 | `avlaoflch/fingerprint.c/.h` | 三层媒体指纹（L1 文件级 / L2 码流级 / L3 画面级）、JSON Lines 索引、相似度判定 |
 | `avlaoflch/s3_fetch.c/.h` | S3/HTTP 远程资源下载：SigV4 签名、HTTPS、临时文件落地（仅 `PushStreamServer` 使用） |
 | `avlaoflch/version.h` | 全项目统一版本号（`AVLAOFLCH_VERSION`），改这一处即可同步所有可执行文件与 REST 接口 |
@@ -199,6 +201,9 @@ LD_LIBRARY_PATH=/workspace/ffmpeg/lib ./build/avlaoflch/PushStreamServer -p 8099
 | GET | `/api/v1/tasks` | 任务列表 |
 | GET | `/api/v1/tasks/{id}` | 任务详情与推流进度 |
 | POST/DELETE | `/api/v1/tasks/{id}/cancel`、`/api/v1/tasks/{id}` | 取消任务 |
+| GET | `/api/v1/tasks/{id}/tracks` | 查询热切换任务的轨道探测结果与当前音轨/字幕/Logo 状态 |
+| POST | `/api/v1/tasks/{id}/tracks` | 运行中切换音轨/字幕（`audio_index`/`subtitle_index`/`subtitle`/`subtitle_charenc`） |
+| PUT/POST | `/api/v1/tasks/{id}/logo` | 运行中替换/隐藏/恢复 Logo（`logo`/`visible`） |
 | POST | `/api/v1/fingerprints` | 单文件指纹（`input` 必填，`level` 1~3，默认 3） |
 | GET | `/api/v1/fingerprints` | 指纹任务列表 |
 | GET | `/api/v1/fingerprints/{id}` | 取结果；取完即释放 |
@@ -232,6 +237,15 @@ curl -X POST localhost:8099/api/v1/tasks -H 'Content-Type: application/json' -d 
   "subtitle_index": -1
 }'
 
+# 创建可热切换任务（hot_switch:true；不传或 false 时完全走原普通任务路径）
+curl -X POST localhost:8099/api/v1/tasks -H 'Content-Type: application/json' -d '{
+  "input": "https://example.com/movie.mkv",
+  "subtitle": "https://example.com/movie.ass",
+  "rtsp": "rtsp://127.0.0.1:5544/live/test",
+  "cuda": false,
+  "hot_switch": true
+}'
+
 curl localhost:8099/api/v1/tasks          # 任务列表
 curl localhost:8099/api/v1/tasks/1        # 单个任务详情
 curl -X DELETE localhost:8099/api/v1/tasks/1   # 取消任务
@@ -239,6 +253,39 @@ curl localhost:8099/api/v1/health         # 健康检查
 ```
 
 任务详情字段：`progress`、`position_ms`、`total_duration_ms`、`elapsed_ms`、`live`，结束时追加 `exit_code`；`logo` 省略时用内置默认 logo，`fade` 默认 `true`，淡入淡出参数默认 `duration_frames=480`、`interval_frames=2880`、`present_frames=1440`。
+
+### 任务热切换（音轨 / 字幕 / Logo）
+
+创建任务时传 `"hot_switch": true` 启用。服务端为该任务启动独立监督线程，按“代”启停推流管线；切换时先校验/准备新资源，再取消并回收旧代、以新参数启一代，并从旧代进度就近关键帧续播。**纯音轨切换**（新旧都启用音频，且采样率/声道与输出编码器一致）优先走**音频原地切换**：只替换音频滤镜图、解码器与音频工作线程，不重建视频/字幕/Logo 和 RTSP 输出会话，避免发布 TEARDOWN/ANNOUNCE 造成的约 1 秒断流；**纯字幕切换**同样优先走**字幕原地切换**：只替换字幕解码器与 libass/PGS 渲染上下文（外挂 ASS/SRT、内嵌文本/PGS、关闭字幕均支持），保持视频编码器和 RTSP 发布会话不变，避免 lalserver 旧订阅连接中途换源造成时间戳/POC 跳变和 HEVC 解码报错；**纯 Logo 切换**（替换图片或显示/隐藏）也优先走**Logo 原地切换**：主循环加载新 Logo 帧并原子替换，视频线程在下一帧前重建滤镜图以适配尺寸变化，视频编码器、输出封装和 RTSP 发布会话保持不变；音频、字幕、Logo 多项同时变化或任一原地切换失败时回退整代软重建。普通任务（未传 `hot_switch`）仍走原路径，二者互不影响。
+
+```shell
+# 查看可切换轨道（探测结果）与当前状态；probe_state=ready 后可用
+curl localhost:8099/api/v1/tasks/1/tracks
+
+# 切换音轨（audio_index 为输入流索引；-1 关闭音频）
+curl -X POST localhost:8099/api/v1/tasks/1/tracks -H 'Content-Type: application/json' \
+  -d '{"audio_index": 2}'
+
+# 切换外挂字幕（subtitle 与 subtitle_index 互斥；subtitle_charenc 可选，默认 UTF-8）
+curl -X POST localhost:8099/api/v1/tasks/1/tracks -H 'Content-Type: application/json' \
+  -d '{"subtitle": "https://example.com/movie.srt", "subtitle_charenc": "UTF-8"}'
+
+# 切到内嵌字幕流；subtitle_index=-1 关闭字幕
+curl -X POST localhost:8099/api/v1/tasks/1/tracks -H 'Content-Type: application/json' \
+  -d '{"subtitle_index": 3}'
+curl -X POST localhost:8099/api/v1/tasks/1/tracks -H 'Content-Type: application/json' \
+  -d '{"subtitle_index": -1}'
+
+# 替换 / 隐藏 / 恢复 Logo（logo 传空串表示恢复内置默认 Logo；visible=false 隐藏）
+curl -X PUT localhost:8099/api/v1/tasks/1/logo -H 'Content-Type: application/json' \
+  -d '{"logo": "https://example.com/logo.png", "visible": true}'
+curl -X PUT localhost:8099/api/v1/tasks/1/logo -H 'Content-Type: application/json' \
+  -d '{"visible": false}'
+```
+
+返回码约定：`202` 已接受并开始切换；`400` 参数错误（如字段缺失、`subtitle` 与 `subtitle_index` 同时给出、`-2`/格式非法）；`404` 任务不存在；`409` 任务非热切换、非运行态、已有切换进行中或任务正在取消；切到不存在的轨道索引等准备失败会记入任务详情的 `last_switch`（`state=failed`），旧代继续推流。任务详情在 `hot_switch:true` 时额外返回 `switching`、`audio_index`、`subtitle`、`subtitle_index`、`subtitle_charenc`、`logo`、`logo_visible`、`tracks_probe`，以及 `last_switch{state,command,message,at}`。
+
+说明：续播按最近关键帧对齐（重播/跳过不超过半个 GOP），因此整代重建切换瞬间进度可能有小幅回退或前跳；输入需支持 seek（本地文件或支持 `Range` 的 HTTP 源），不可 seek 的直播流会退化为从可定位点重新起流。纯音轨原地切换不重启输出会话，输入源位置连续，无需 seek。纯字幕、纯音轨、纯 Logo 原地切换成功时在 `last_switch.message` 中带 `applied(in-place)` 标记。控速器在输入停顿恢复后若偏离墙钟超过 5 秒会重新对齐基准，避免瞬时快进/突发补帧；成功原地切音频的任务在 `last_switch.message` 中带 `applied(in-place)` 标记。
 
 服务默认不挂媒体目录，所以 `input`/`subtitle`/`logo` 优先用 `http(s)` 地址；确有本地文件时，需自行把所在目录挂进容器（路径保持绝对路径不变）。
 
@@ -257,7 +304,7 @@ curl localhost:8099/api/v1/health         # 健康检查
 
 流式输入会自动追加打开参数：`rw_timeout=15s`、`reconnect=1`、`reconnect_streamed=1`、`reconnect_delay_max=5`、`probesize/analyzeduration=5s`，`rtsp://` 额外强制 `rtsp_transport=tcp`。本地文件保持原行为。
 
-进度口径：拿不到总时长（直播/未知）时任务详情返回 `"live":true`、`"total_duration_ms":-1`，`progress` 恒 0，进度只能看 `elapsed_ms`（墙钟）与 `position_ms`（已推位置）；点播文件（本地或 http 直链）`live:false`，`progress` 正常递增。快进/快退当前未实现（管线内 `av_seek_frame` 路径是注释状态），流式源天然不可 seek。
+进度口径：拿不到总时长（直播/未知）时任务详情返回 `"live":true`、`"total_duration_ms":-1`，`progress` 恒 0，进度只能看 `elapsed_ms`（墙钟）与 `position_ms`（已推位置）；点播文件（本地或 http 直链）`live:false`，`progress` 正常递增。普通任务的快进/快退仍未实现（管线内 `handle_seek` 路径是注释状态）；热切换任务的续播 seek 仅在其内部启用，流式源天然不可 seek。
 
 `/api/v1/health` 返回 `version` 字段（当前 `0.1.0`）；`PushStream`、`PushStreamThread`、`PushStreamCudaThread`、`PushStreamServer` 的 `-h/--help` 首行同样带版本号。版本号统一定义在 `avlaoflch/version.h` 的 `AVLAOFLCH_VERSION`，只改这一处即可全局同步。
 

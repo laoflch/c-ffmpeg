@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <pthread.h>
 
 //#include "complex_filter.h"
 #define GROW_ARRAY(array, nb_elems)\
@@ -180,6 +181,17 @@ typedef struct FilterGraph {
      * 避免每帧 av_buffersrc_parameters_set 触发滤镜重配（CUDA 上尤其贵）。 */
     int sub_buf_w;
     int sub_buf_h;
+
+    /* 热切换：字幕状态（ass / sub_frame / 解码器）在推流主循环与视频工作线程间共享，
+     * 原地切换字幕时必须用该锁保证视频线程不会使用已释放的旧上下文。 */
+    pthread_mutex_t sub_lock;
+    int sub_lock_init;
+
+    /* 热切换：Logo 原地替换。主循环原子替换 *logo_frame 后置 logo_rebuild_req，
+     * 视频线程在当前帧处理前释放旧滤镜图并重建（编码器/RTSP 会话不变）。 */
+    volatile int logo_rebuild_req;
+    AVFrame *logo_retired[64];
+    int logo_retired_count;
 } FilterGraph;
 
 typedef struct InputStream {
@@ -198,6 +210,7 @@ typedef struct InputStream {
     AVPacket *pkt;
     int64_t seek_offset;
     int64_t       start;     /* time when read started */
+    bool          rate_anchored; /* 控速基准是否已对齐到首包 pts（热切换续播用） */
     /* predicted dts of the next packet read for this stream or (when there are
      * several frames in a packet) of the next frame in current packet (in AV_TIME_BASE units) */
     int64_t       next_dts;
@@ -439,7 +452,35 @@ typedef struct TaskHandleProcessControl {
 
      int64_t seek_time;//输入流跳跃时间，正值快进，负值后退，时间单位秒(s)
 
+     /* 热切换续播：>0 时在打开输入后 seek 到该毫秒位置再开始推流。
+      * 仅热切换管线使用，普通任务保持 0，行为不变。 */
+     int64_t resume_seek_ms;
 
+     /* 热切换：音频原地切换请求（仅 hot_switch 管线使用）。
+      * 监督线程写 audio_switch_index 并置 audio_switch_req=1；推流主循环在安全边界
+      * 只替换音频解码链，不重建视频/滤镜/RTSP 输出，完成后置 audio_switch_done=1。
+      * 若目标音轨与当前输出不兼容，主循环返回非 0，监督线程回退到整代软重建。 */
+     volatile int audio_switch_req;
+     volatile int audio_switch_index;
+     volatile int audio_switch_done;
+     volatile int audio_switch_ret;
+
+     /* 热切换：字幕原地切换请求（仅 hot_switch 管线使用）。
+      * 保持视频解码/滤镜/编码器和 RTSP 输出会话不变，只替换字幕解码器与渲染上下文，
+      * 避免整代重建触发 RTSP 发布会话重启（lal 不会断开已有订阅者，客户端会看到
+      * 时间戳跳变/POC 重置导致 HEVC 解码器报错）。 */
+     volatile int sub_switch_req;
+     volatile int sub_switch_done;
+     volatile int sub_switch_ret;
+     volatile int sub_switch_index;       /* 目标内嵌字幕流索引；-1 表示外挂或无字幕 */
+     char sub_switch_path[512];           /* 外挂字幕本地/临时文件路径，空串表示无外挂 */
+     char sub_switch_charenc[64];
+
+     /* 热切换：Logo 原地切换请求（替换图片或显示/隐藏），仅重建视频滤镜图，不重启 RTSP 会话 */
+     volatile int logo_switch_req;
+     volatile int logo_switch_done;
+     volatile int logo_switch_ret;
+     char logo_switch_path[1024];
 
 } TaskHandleProcessControl;
 

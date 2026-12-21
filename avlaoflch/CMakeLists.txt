@@ -86,6 +86,7 @@ target_link_libraries(PushStream ${FFMPEG_LIB} ${FFMPEG_LIB_THREAD} avlaoflch)
 # s3_fetch 负责把 s3:// 与 http(s) 资源下载到本地临时文件（字幕/Logo）
 add_executable(PushStreamServer
     push_stream_server.c
+    hot_switch.c
     fingerprint.c
     s3_fetch.c
     third_party/mongoose/mongoose.c)
@@ -101,3 +102,4 @@ file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/push_stream_thread.h DESTINATION ${CMAKE_B
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/subtitle.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/drawutils.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/version.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)
+file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/hot_switch.h DESTINATION ${CMAKE_BINARY_DIR}/avlaoflch)

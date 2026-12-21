@@ -11,6 +11,9 @@
  *   GET    /api/v1/tasks/{id}          查询单个任务详情（含推流进度）
  *   POST   /api/v1/tasks/{id}/cancel   取消任务
  *   DELETE /api/v1/tasks/{id}          取消任务
+ *   GET    /api/v1/tasks/{id}/tracks   查询热切换任务轨道探测与当前音轨/字幕/Logo
+ *   POST   /api/v1/tasks/{id}/tracks   热切换音轨/字幕
+ *   PUT/POST /api/v1/tasks/{id}/logo   热切换 Logo（替换/隐藏/恢复）
  *
  * 创建任务的 JSON 字段（input/rtsp 必填）:
  *   input            输入媒体来源：本地路径，或 http(s)/rtsp/rtmp/udp 等流式地址
@@ -24,9 +27,12 @@
  *   cuda             是否启用 CUDA 硬解硬编，默认 false
  *   fade             Logo 是否周期淡入淡出，默认 true
  *   duration_frames / interval_frames / present_frames  Logo 淡入淡出参数
+ *   hot_switch       是否启用任务内热切换（独立监督线程/代管线），默认 false；
+ *                    仅 hot_switch:true 的任务开放 /tracks 与 /logo 端点
  *
- * 进度字段来自管线每处理一个视频包时写入的 pass_duration / total_duration，
- * HTTP 线程只做只读采样，不阻塞推流线程。
+ * 普通任务的进度字段来自管线每处理一个视频包时写入的 pass_duration / total_duration；
+ * 热切换任务（hot_switch:true）由 hot_switch.c 的监督线程采样快照，HTTP 线程只做只读采样，
+ * 不阻塞推流线程。
  */
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
@@ -47,6 +53,7 @@
 
 #include "complex_filter.h"
 #include "fingerprint.h"
+#include "hot_switch.h"
 #include "mongoose.h"
 #include "push_stream_thread.h"
 #include "s3_fetch.h"
@@ -94,6 +101,12 @@ typedef struct push_task {
     uint64_t duration_frames;
     uint64_t interval_frames;
     uint64_t present_frames;
+
+    /* 热切换独立管线：hot_switch=true 的任务走 HotSwitchTask 监督线程，
+     * 普通任务仍走原来的 push2rtsp_sub_logo_thread 路径，两者互不共享状态。 */
+    bool hot_switch;
+    HotSwitchTask *hs;
+    bool logo_visible;
 
     /* 运行期由管线写入，任务结束后缓存最终值并释放 */
     TaskHandleProcessInfo *info;
@@ -578,6 +591,11 @@ static void free_task(push_task *t)
     free(t->logo);
     if (t->info)
         task_handle_process_info_free(t->info);
+    if (t->hs) {
+        hot_switch_request_cancel(t->hs);
+        hot_switch_wait(t->hs, NULL);
+        hot_switch_destroy(t->hs);
+    }
     free(t);
 }
 
@@ -594,8 +612,39 @@ static void *push_task_thread(void *arg)
     int ret = 0;
     int state;
 
-    av_log(NULL, AV_LOG_INFO, "task %d start: input=%s rtsp=%s cuda=%d\n",
-           t->id, t->input, t->rtsp, t->cuda);
+    av_log(NULL, AV_LOG_INFO, "task %d start: input=%s rtsp=%s cuda=%d hot_switch=%d\n",
+           t->id, t->input, t->rtsp, t->cuda, t->hot_switch ? 1 : 0);
+
+    /* 热切换任务：由 HotSwitchTask 独立监督线程管理各代管线，不经过下方旧路径 */
+    if (t->hot_switch) {
+        HotSwitchResult res;
+        hot_switch_wait(t->hs, &res);
+        ret = res.exit_code;
+        if (ret != 0 && res.error[0])
+            snprintf(task_err, sizeof(task_err), "%s", res.error);
+
+        pthread_mutex_lock(&g_lock);
+        t->final_total_duration = res.total_duration;
+        t->final_pass_duration = res.pass_duration;
+        t->final_rate = res.handled_rate;
+        t->exit_code = ret;
+        t->finished_at = time(NULL);
+        if (t->state == TASK_CANCELING)
+            t->state = TASK_CANCELED;
+        else
+            t->state = (ret == 0) ? TASK_FINISHED : TASK_FAILED;
+        if (ret != 0) {
+            if (task_err[0])
+                snprintf(t->error, sizeof(t->error), "%s", task_err);
+            else if (t->error[0] == '\0')
+                snprintf(t->error, sizeof(t->error), "hot-switch pipeline failed (ret=%d)", ret);
+        }
+        state = t->state;
+        pthread_mutex_unlock(&g_lock);
+        av_log(NULL, AV_LOG_INFO, "task %d end: ret=%d state=%s (hot_switch)\n",
+               t->id, ret, state_name(state));
+        return NULL;
+    }
 
     /* subtitle/logo 支持 s3://bucket/key 与 http(s) 直链，先落到本地临时文件 */
     int fetch_rc = s3_fetch_to_temp(&g_s3, t->subtitle, ".ass",
@@ -679,8 +728,25 @@ static const char *task_encoder_name(bool cuda, const char *codec)
 static void render_task(str_buf *sb, const push_task *t, bool detail)
 {
     TaskHandleProcessInfo *info = t->info;
-    int64_t total = info ? info->total_duration : t->final_total_duration;
-    int64_t pos = info ? info->pass_duration : t->final_pass_duration;
+    HotSwitchSnapshot hss;
+    bool has_hss = false;
+    bool finished = (t->state == TASK_FINISHED || t->state == TASK_FAILED || t->state == TASK_CANCELED);
+
+    if (t->hot_switch && t->hs) {
+        hot_switch_get_snapshot(t->hs, &hss);
+        has_hss = true;
+    }
+    int64_t total;
+    int64_t pos;
+    if (has_hss) {
+        total = (t->state == TASK_RUNNING || t->state == TASK_CANCELING)
+                    ? hss.total_duration : t->final_total_duration;
+        pos = (t->state == TASK_RUNNING || t->state == TASK_CANCELING)
+                  ? hss.pass_duration : t->final_pass_duration;
+    } else {
+        total = info ? info->total_duration : t->final_total_duration;
+        pos = info ? info->pass_duration : t->final_pass_duration;
+    }
     time_t end = t->finished_at ? t->finished_at : time(NULL);
     double progress = 0.0;
     int64_t elapsed_ms = (t->started_at > 0) ? (int64_t)(end - t->started_at) * 1000 : 0;
@@ -708,17 +774,37 @@ static void render_task(str_buf *sb, const push_task *t, bool detail)
     sb_json_str(sb, t->rtsp);
     sb_printf(sb, ",\"started_at\":%lld", (long long)t->started_at);
     sb_printf(sb, ",\"finished_at\":%lld", (long long)t->finished_at);
-    if (t->state == TASK_FINISHED || t->state == TASK_FAILED || t->state == TASK_CANCELED)
+    if (t->hot_switch)
+        sb_printf(sb, ",\"hot_switch\":true,\"switching\":%s", (has_hss && hss.switching) ? "true" : "false");
+    if (finished)
         sb_printf(sb, ",\"exit_code\":%d", t->exit_code);
     if (detail) {
         sb_printf(sb, ",\"input\":");
         sb_json_str(sb, t->input);
         sb_printf(sb, ",\"subtitle\":");
-        sb_json_str(sb, t->subtitle);
+        sb_json_str(sb, has_hss ? hss.subtitle : t->subtitle);
         sb_printf(sb, ",\"logo\":");
-        sb_json_str(sb, t->logo);
+        sb_json_str(sb, has_hss ? hss.logo : t->logo);
         sb_printf(sb, ",\"video_index\":%d,\"audio_index\":%d,\"subtitle_index\":%d",
-                  t->video_index, t->audio_index, t->subtitle_index);
+                  t->video_index,
+                  has_hss ? hss.audio_index : t->audio_index,
+                  has_hss ? hss.subtitle_index : t->subtitle_index);
+        if (has_hss) {
+            sb_printf(sb, ",\"logo_visible\":%s", hss.logo_visible ? "true" : "false");
+            sb_printf(sb, ",\"subtitle_charenc\":");
+            sb_json_str(sb, hss.subtitle_charenc);
+            sb_printf(sb, ",\"tracks_probe\":");
+            sb_json_str(sb, hss.probe_state);
+            if (hss.last_switch_state[0] != '\0') {
+                sb_printf(sb, ",\"last_switch\":{\"state\":");
+                sb_json_str(sb, hss.last_switch_state);
+                sb_printf(sb, ",\"command\":");
+                sb_json_str(sb, hss.last_switch_cmd);
+                sb_printf(sb, ",\"message\":");
+                sb_json_str(sb, hss.last_switch_message);
+                sb_printf(sb, ",\"at\":%lld}", hss.last_switch_at);
+            }
+        }
     }
     if (t->error[0] != '\0') {
         sb_printf(sb, ",\"error\":");
@@ -1775,39 +1861,80 @@ static void handle_create(struct mg_connection *c, struct mg_http_message *hm)
         free(res_param);
     }
 
-    t->info = task_handle_process_info_alloc();
-    if (!t->info || !t->input || !t->subtitle || !t->rtsp || !t->logo) {
+    /* 输出编码：codec 显式指定 h264/hevc 时听调用方，缺省/auto 按硬件自动
+     * （CUDA 默认 HEVC，CPU 默认 H.264）；rtmp(FLV) 容器不支持 HEVC，强制回落 H.264。 */
+    enum AVCodecID vcodec_id = t->cuda ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
+    if (codec_param && *codec_param) {
+        if (!strcasecmp(codec_param, "h264") || !strcasecmp(codec_param, "avc"))
+            vcodec_id = AV_CODEC_ID_H264;
+        else if (!strcasecmp(codec_param, "hevc") || !strcasecmp(codec_param, "h265") ||
+                 !strcasecmp(codec_param, "h.265"))
+            vcodec_id = AV_CODEC_ID_HEVC;
+        /* 其它值（含 auto）保持按硬件自动的结果 */
+    }
+    if (!strncmp(t->rtsp, "rtmp", 4))
+        vcodec_id = AV_CODEC_ID_H264;
+    snprintf(t->codec, sizeof(t->codec), "%s",
+             vcodec_id == AV_CODEC_ID_HEVC ? "hevc" : "h264");
+
+    t->hot_switch = false;
+    mg_json_get_bool(hm->body, "$.hot_switch", &t->hot_switch);
+    t->logo_visible = true;
+
+    if (!t->input || !t->subtitle || !t->rtsp || !t->logo) {
         free_task(t);
         reply_error(c, 500, "out of memory");
         t = NULL;
         goto out;
     }
-    /* 输出编码：codec 显式指定 h264/hevc 时听调用方，缺省/auto 按硬件自动
-     * （CUDA 默认 HEVC，CPU 默认 H.264）；rtmp(FLV) 容器不支持 HEVC，强制回落 H.264。 */
-    {
-        enum AVCodecID vcodec_id = t->cuda ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
-        if (codec_param && *codec_param) {
-            if (!strcasecmp(codec_param, "h264") || !strcasecmp(codec_param, "avc"))
-                vcodec_id = AV_CODEC_ID_H264;
-            else if (!strcasecmp(codec_param, "hevc") || !strcasecmp(codec_param, "h265") ||
-                     !strcasecmp(codec_param, "h.265"))
-                vcodec_id = AV_CODEC_ID_HEVC;
-            /* 其它值（含 auto）保持按硬件自动的结果 */
+
+    if (t->hot_switch) {
+        HotSwitchParams hp;
+        char hs_err[128] = {0};
+        memset(&hp, 0, sizeof(hp));
+        hp.input = t->input;
+        hp.rtsp = t->rtsp;
+        hp.subtitle = t->subtitle;
+        hp.logo = t->logo;
+        hp.logo_visible = true;
+        hp.video_index = t->video_index;
+        hp.audio_index = t->audio_index;
+        hp.subtitle_index = t->subtitle_index;
+        hp.subtitle_charenc = "UTF-8";
+        hp.cuda = t->cuda;
+        hp.fade = t->fade;
+        hp.width = t->width;
+        hp.height = t->height;
+        hp.video_codec_id = vcodec_id;
+        hp.duration_frames = t->duration_frames;
+        hp.interval_frames = t->interval_frames;
+        hp.present_frames = t->present_frames;
+        hp.s3 = &g_s3;
+        t->hs = hot_switch_create(&hp, hs_err, sizeof(hs_err));
+        if (!t->hs) {
+            free_task(t);
+            t = NULL;
+            reply_error(c, 500, hs_err[0] ? hs_err : "could not create hot-switch pipeline");
+            goto out;
         }
-        if (!strncmp(t->rtsp, "rtmp", 4))
-            vcodec_id = AV_CODEC_ID_H264;
+    } else {
+        t->info = task_handle_process_info_alloc();
+        if (!t->info) {
+            free_task(t);
+            reply_error(c, 500, "out of memory");
+            t = NULL;
+            goto out;
+        }
         t->info->video_codec_id = vcodec_id;
-        snprintf(t->codec, sizeof(t->codec), "%s",
-                 vcodec_id == AV_CODEC_ID_HEVC ? "hevc" : "h264");
+        t->info->width = t->width;
+        t->info->height = t->height;
+        t->info->control->subtitle_time_offset = 0;
+        t->info->control->subtitle_charenc = (char *)"UTF-8";
+        t->info->encodec_para->v_gop_size = 120;
+        t->info->encodec_para->v_max_b_frames = 5;
+        t->info->encodec_para->aq_min = 60;
+        t->info->encodec_para->aq_max = 60;
     }
-    t->info->width = t->width;
-    t->info->height = t->height;
-    t->info->control->subtitle_time_offset = 0;
-    t->info->control->subtitle_charenc = (char *)"UTF-8";
-    t->info->encodec_para->v_gop_size = 120;
-    t->info->encodec_para->v_max_b_frames = 5;
-    t->info->encodec_para->aq_min = 60;
-    t->info->encodec_para->aq_max = 60;
 
     pthread_mutex_lock(&g_lock);
     if (g_task_count >= MAX_TASKS) {
@@ -1907,7 +2034,9 @@ static void handle_cancel(struct mg_connection *c, int id)
         code = 404;
     } else if (t->state == TASK_RUNNING) {
         t->state = TASK_CANCELING;
-        if (t->info)
+        if (t->hot_switch && t->hs)
+            hot_switch_request_cancel(t->hs);
+        else if (t->info)
             t->info->control->task_cancel = true;
         code = 202;
     } else if (t->state == TASK_CANCELING) {
@@ -1932,6 +2061,198 @@ static void handle_cancel(struct mg_connection *c, int id)
     sb_printf(&sb, "{\"id\":%d,\"state\":\"canceling\"}", id);
     pthread_mutex_unlock(&g_lock);
     reply_json(c, code, &sb);
+}
+
+/* ---------------- 热切换（仅 hot_switch:true 任务） ---------------- */
+
+static bool check_hot_switch_task(struct mg_connection *c, int id,
+                                  HotSwitchTask **hs_out, int *state_out)
+{
+    push_task *t;
+    bool found = false;
+    bool hot = false;
+    HotSwitchTask *hs = NULL;
+    int state = 0;
+
+    pthread_mutex_lock(&g_lock);
+    t = find_task_locked(id);
+    if (t) {
+        found = true;
+        hot = t->hot_switch && t->hs != NULL;
+        hs = t->hs;
+        state = t->state;
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (!found) {
+        reply_error(c, 404, "task not found");
+        return false;
+    }
+    if (!hot) {
+        reply_error(c, 409, "task is not hot-switchable (create with hot_switch:true)");
+        return false;
+    }
+    if (hs_out)
+        *hs_out = hs;
+    if (state_out)
+        *state_out = state;
+    return true;
+}
+
+static void handle_tracks_get(struct mg_connection *c, int id)
+{
+    HotSwitchTask *hs = NULL;
+    int state = 0;
+    HotSwitchSnapshot snap;
+    str_buf sb;
+    char *streams;
+
+    if (!check_hot_switch_task(c, id, &hs, &state))
+        return;
+
+    hot_switch_get_snapshot(hs, &snap);
+    streams = hot_switch_get_tracks_json(hs);
+
+    sb_init(&sb, 1024);
+    sb_printf(&sb, "{\"id\":%d,\"hot_switch\":true,\"state\":\"%s\",\"probe_state\":",
+              id, state_name(state));
+    sb_json_str(&sb, snap.probe_state);
+    sb_printf(&sb, ",\"current\":{\"audio_index\":%d,\"subtitle_index\":%d,\"subtitle\":",
+              snap.audio_index, snap.subtitle_index);
+    sb_json_str(&sb, snap.subtitle);
+    sb_printf(&sb, ",\"subtitle_charenc\":");
+    sb_json_str(&sb, snap.subtitle_charenc);
+    sb_printf(&sb, ",\"logo\":");
+    sb_json_str(&sb, snap.logo);
+    sb_printf(&sb, ",\"logo_visible\":%s}", snap.logo_visible ? "true" : "false");
+    sb_printf(&sb, ",\"streams\":%s}", streams ? streams : "null");
+    free(streams);
+    reply_json(c, 200, &sb);
+}
+
+static void handle_tracks_set(struct mg_connection *c, struct mg_http_message *hm, int id)
+{
+    HotSwitchTask *hs = NULL;
+    int state = 0;
+    bool has_audio = mg_json_get(hm->body, "$.audio_index", NULL) >= 0;
+    bool has_sub_idx = mg_json_get(hm->body, "$.subtitle_index", NULL) >= 0;
+    bool has_sub = mg_json_get(hm->body, "$.subtitle", NULL) >= 0;
+    long audio_val = mg_json_get_long(hm->body, "$.audio_index", -2);
+    long sub_idx_val = mg_json_get_long(hm->body, "$.subtitle_index", -2);
+    char *sub_path = has_sub ? mg_json_get_str(hm->body, "$.subtitle") : NULL;
+    char *charenc = mg_json_get_str(hm->body, "$.subtitle_charenc");
+    HotSwitchSubmit req;
+    char err[128] = {0};
+    int rc;
+    str_buf sb;
+
+    if (!has_audio && !has_sub_idx && !has_sub) {
+        reply_error(c, 400, "audio_index, subtitle_index or subtitle is required");
+        goto out;
+    }
+    if (has_sub && has_sub_idx) {
+        reply_error(c, 400, "subtitle and subtitle_index are mutually exclusive");
+        goto out;
+    }
+    if (has_audio && audio_val < -1) {
+        reply_error(c, 400, "audio_index must be >= -1");
+        goto out;
+    }
+    if (has_sub_idx && sub_idx_val < -1) {
+        reply_error(c, 400, "subtitle_index must be >= -1");
+        goto out;
+    }
+    if (has_sub && (!sub_path || (sub_path[0] && strlen(sub_path) > 1000))) {
+        reply_error(c, 400, "invalid subtitle path");
+        goto out;
+    }
+
+    if (!check_hot_switch_task(c, id, &hs, &state))
+        goto out;
+    if (state != TASK_RUNNING) {
+        reply_error(c, 409, "task is not running");
+        goto out;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.audio_index = has_audio ? (int)audio_val : -2;
+    req.subtitle_index = has_sub_idx ? (int)sub_idx_val : -2;
+    req.set_subtitle = has_sub;
+    req.subtitle = has_sub ? sub_path : NULL;
+    req.subtitle_charenc = (charenc && charenc[0]) ? charenc : NULL;
+    req.set_logo = false;
+    req.logo = NULL;
+    req.logo_visible = -1;
+
+    rc = hot_switch_submit(hs, &req, err, sizeof(err));
+    if (rc == 0) {
+        sb_init(&sb, 128);
+        sb_printf(&sb, "{\"id\":%d,\"accepted\":true,\"state\":\"switching\"}", id);
+        reply_json(c, 202, &sb);
+    } else {
+        reply_error(c, 409, err[0] ? err : "switch rejected");
+    }
+
+out:
+    free(sub_path);
+    free(charenc);
+}
+
+static void handle_logo_set(struct mg_connection *c, struct mg_http_message *hm, int id)
+{
+    HotSwitchTask *hs = NULL;
+    int state = 0;
+    bool has_logo = mg_json_get(hm->body, "$.logo", NULL) >= 0;
+    bool has_visible = mg_json_get(hm->body, "$.visible", NULL) >= 0;
+    char *logo = has_logo ? mg_json_get_str(hm->body, "$.logo") : NULL;
+    bool visible = true;
+    HotSwitchSubmit req;
+    char err[128] = {0};
+    int rc;
+    str_buf sb;
+
+    if (!has_logo && !has_visible) {
+        reply_error(c, 400, "logo or visible is required");
+        goto out;
+    }
+    if (has_visible)
+        mg_json_get_bool(hm->body, "$.visible", &visible);
+    if (has_logo) {
+        if (!logo)
+            logo = strdup("");
+        if (logo[0] == '\0') {
+            free(logo);
+            logo = strdup(default_logo_path());
+        }
+    }
+
+    if (!check_hot_switch_task(c, id, &hs, &state))
+        goto out;
+    if (state != TASK_RUNNING) {
+        reply_error(c, 409, "task is not running");
+        goto out;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.audio_index = -2;
+    req.subtitle_index = -2;
+    req.set_subtitle = false;
+    req.subtitle_charenc = NULL;
+    req.set_logo = has_logo;
+    req.logo = has_logo ? logo : NULL;
+    req.logo_visible = has_visible ? (visible ? 1 : 0) : -1;
+
+    rc = hot_switch_submit(hs, &req, err, sizeof(err));
+    if (rc == 0) {
+        sb_init(&sb, 128);
+        sb_printf(&sb, "{\"id\":%d,\"accepted\":true,\"state\":\"switching\"}", id);
+        reply_json(c, 202, &sb);
+    } else {
+        reply_error(c, 409, err[0] ? err : "switch rejected");
+    }
+
+out:
+    free(logo);
 }
 
 static int parse_id(struct mg_str cap)
@@ -2095,6 +2416,29 @@ static void http_fn(struct mg_connection *c, int ev, void *ev_data)
         return;
     }
 
+    if (mg_match(hm->uri, mg_str("/api/v1/tasks/#/tracks"), caps)) {
+        int id = parse_id(caps[0]);
+        if (mg_match(hm->method, mg_str("GET"), NULL)) {
+            handle_tracks_get(c, id);
+        } else if (mg_match(hm->method, mg_str("POST"), NULL)) {
+            handle_tracks_set(c, hm, id);
+        } else {
+            reply_error(c, 405, "method not allowed");
+        }
+        return;
+    }
+
+    if (mg_match(hm->uri, mg_str("/api/v1/tasks/#/logo"), caps)) {
+        int id = parse_id(caps[0]);
+        if (mg_match(hm->method, mg_str("PUT"), NULL) ||
+            mg_match(hm->method, mg_str("POST"), NULL)) {
+            handle_logo_set(c, hm, id);
+        } else {
+            reply_error(c, 405, "method not allowed");
+        }
+        return;
+    }
+
     if (mg_match(hm->uri, mg_str("/api/v1/tasks/#/cancel"), caps)) {
         if (!mg_match(hm->method, mg_str("POST"), NULL)) {
             reply_error(c, 405, "method not allowed");
@@ -2162,6 +2506,9 @@ static void print_usage(int level, const char *prog)
             "  GET    /api/v1/tasks/{id}          任务详情与推流进度\n"
             "  POST   /api/v1/tasks/{id}/cancel   取消任务\n"
             "  DELETE /api/v1/tasks/{id}          取消任务\n"
+            "  GET    /api/v1/tasks/{id}/tracks   热切换任务：查询轨道与当前状态\n"
+            "  POST   /api/v1/tasks/{id}/tracks   热切换任务：切换音轨/字幕\n"
+            "  PUT    /api/v1/tasks/{id}/logo     热切换任务：替换/隐藏/恢复 Logo\n"
             "\n"
             "指纹与媒体库:\n"
             "  POST   /api/v1/fingerprints        单文件指纹(JSON: input 必填, level 1~3)\n"

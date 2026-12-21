@@ -76,6 +76,272 @@ static void init_dynamic_subtitle_ass(FilterGraph *filter_graph_des, int width, 
            filter_graph_des->subtitle_stream_index, width, height);
 }
 
+/* 释放一个由本文件新建的 AssContext（不动 filename/charenc 字符串所有权）。 */
+static void hs_free_ass_context(AssContext *ass)
+{
+    if (!ass)
+        return;
+    if (ass->track)
+        ass_free_track(ass->track);
+    if (ass->renderer)
+        ass_renderer_done(ass->renderer);
+    if (ass->library)
+        ass_library_done(ass->library);
+    av_free(ass);
+}
+
+static AssContext *hs_create_dynamic_ass(AVCodecContext *dec_ctx, const char *charenc,
+                                         int width, int height)
+{
+    if (!dec_ctx || width <= 0 || height <= 0)
+        return NULL;
+    AssContext *ass = (AssContext *)av_mallocz(sizeof(*ass));
+    if (!ass)
+        return NULL;
+    ass->filename = av_strdup("");
+    ass->stream_index = -1;
+    ass->charenc = av_strdup(charenc && charenc[0] ? charenc : "UTF-8");
+    if (!ass->filename || !ass->charenc) {
+        av_free(ass->filename);
+        av_free(ass->charenc);
+        av_free(ass);
+        return NULL;
+    }
+    if (init(ass) < 0) {
+        av_free(ass->filename);
+        av_free(ass->charenc);
+        av_free(ass);
+        return NULL;
+    }
+    config_input(ass, AV_PIX_FMT_RGBA, width, height);
+    if (init_subtitles_dynamic(ass, dec_ctx) < 0) {
+        hs_free_ass_context(ass);
+        av_free(ass->filename);
+        av_free(ass->charenc);
+        return NULL;
+    }
+    return ass;
+}
+
+static AssContext *hs_create_external_ass(const char *path, const char *charenc,
+                                          int width, int height)
+{
+    if (!path || !path[0] || width <= 0 || height <= 0)
+        return NULL;
+    AssContext *ass = (AssContext *)av_mallocz(sizeof(*ass));
+    if (!ass)
+        return NULL;
+    ass->filename = av_strdup(path);
+    ass->stream_index = -1;
+    ass->charenc = av_strdup(charenc && charenc[0] ? charenc : "UTF-8");
+    if (!ass->filename || !ass->charenc) {
+        av_free(ass->filename);
+        av_free(ass->charenc);
+        av_free(ass);
+        return NULL;
+    }
+    if (init(ass) < 0) {
+        av_free(ass->filename);
+        av_free(ass->charenc);
+        av_free(ass);
+        return NULL;
+    }
+    config_input(ass, AV_PIX_FMT_RGBA, width, height);
+    size_t plen = strlen(path);
+    int is_ass = (plen >= 4 && strcasecmp(path + plen - 4, ".ass") == 0);
+    int ret = is_ass ? init_ass(ass) : init_subtitles(ass);
+    if (ret < 0) {
+        hs_free_ass_context(ass);
+        av_free(ass->filename);
+        av_free(ass->charenc);
+        return NULL;
+    }
+    return ass;
+}
+
+static void hs_free_subtitle_input_stream(InputStream *ist)
+{
+    if (!ist)
+        return;
+    if (ist->dec_ctx) {
+        avcodec_free_context(&ist->dec_ctx);
+    }
+    if (ist->decoded_frame)
+        av_frame_free(&ist->decoded_frame);
+    if (ist->filter_frame)
+        av_frame_free(&ist->filter_frame);
+    if (ist->decoder_opts)
+        av_dict_free(&ist->decoder_opts);
+    av_free(ist);
+}
+
+/*
+ * 原地切换字幕（保持视频解码/滤镜/编码器和 RTSP 输出会话不变）。
+ * target_index >= 0: 切到内嵌字幕流（文本走 libass 动态 ASS，PGS 走位图队列）；
+ * ext_path 非空: 切到外挂字幕文件（ASS 或 SRT 等）；
+ * 两者都为空且 target_index < 0: 关闭字幕。
+ * 返回 0 成功；<0 失败（调用方应回退整代重建）。
+ */
+static int hs_try_inplace_subtitle_switch(AVFormatContext *ifmt_ctx,
+                                          InputStream **input_streams,
+                                          int nb_input_streams,
+                                          int *stream_mapping,
+                                          int stream_mapping_size,
+                                          enum AVHWDeviceType hw_type,
+                                          AVBufferRef **hw_device_ctx,
+                                          FilterGraph *fg,
+                                          SubtitleFrame **sub_frame_io,
+                                          int target_index,
+                                          const char *ext_path,
+                                          const char *charenc,
+                                          int enc_w,
+                                          int enc_h)
+{
+    if (!ifmt_ctx || !input_streams || !stream_mapping || !fg || !sub_frame_io)
+        return -1;
+    if (enc_w <= 0 || enc_h <= 0)
+        return -2;
+    if (!ext_path)
+        ext_path = "";
+    if (!charenc)
+        charenc = "";
+
+    /* 定位当前字幕槽位；没有则找一个空闲槽位 */
+    int old_slot = -1;
+    for (int si = 0; si < stream_mapping_size; si++) {
+        int slot = stream_mapping[si];
+        if (slot >= 0 && slot < nb_input_streams && input_streams[slot] &&
+            input_streams[slot]->st &&
+            input_streams[slot]->st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+            old_slot = slot;
+            break;
+        }
+    }
+    int slot = old_slot;
+    if (slot < 0) {
+        for (int i = 0; i < nb_input_streams; i++) {
+            if (!input_streams[i]) {
+                slot = i;
+                break;
+            }
+        }
+    }
+
+    bool need_embedded = (ext_path[0] == '\0' && target_index >= 0);
+    if (need_embedded) {
+        if (target_index >= ifmt_ctx->nb_streams || target_index >= stream_mapping_size)
+            return -3;
+        AVStream *st = ifmt_ctx->streams[target_index];
+        if (!st || !st->codecpar || st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE)
+            return -4;
+        if (slot < 0)
+            return -5;
+    }
+
+    /* 准备新解码器（内嵌字幕） */
+    InputStream *new_ist = NULL;
+    if (need_embedded) {
+        InputStream *tmp_arr[1] = {0};
+        add_input_stream_cuda(ifmt_ctx, target_index, 0, false, hw_type,
+                              hw_device_ctx, tmp_arr);
+        new_ist = tmp_arr[0];
+        if (!new_ist || !new_ist->dec_ctx) {
+            hs_free_subtitle_input_stream(new_ist);
+            return -6;
+        }
+    }
+
+    /* 准备新渲染上下文（在锁外构建，失败时不影响当前播放） */
+    AssContext *new_ass = NULL;
+    SubtitleFrame *new_sf = NULL;
+    if (ext_path[0] != '\0') {
+        new_ass = hs_create_external_ass(ext_path, charenc, enc_w, enc_h);
+        if (!new_ass) {
+            hs_free_subtitle_input_stream(new_ist);
+            return -7;
+        }
+    } else if (need_embedded) {
+        const AVCodecDescriptor *desc =
+            avcodec_descriptor_get(ifmt_ctx->streams[target_index]->codecpar->codec_id);
+        if (desc && (desc->props & AV_CODEC_PROP_BITMAP_SUB)) {
+            new_sf = alloc_subtitle_frame();
+            if (!new_sf) {
+                hs_free_subtitle_input_stream(new_ist);
+                return -8;
+            }
+        } else {
+            new_ass = hs_create_dynamic_ass(new_ist->dec_ctx, charenc, enc_w, enc_h);
+            if (!new_ass) {
+                hs_free_subtitle_input_stream(new_ist);
+                return -9;
+            }
+        }
+    }
+
+    AssContext *old_ass = NULL;
+    SubtitleFrame *old_sf = NULL;
+    InputStream *old_ist = NULL;
+
+    if (fg->sub_lock_init)
+        pthread_mutex_lock(&fg->sub_lock);
+
+    /* 清除所有旧字幕流映射 */
+    for (int si = 0; si < stream_mapping_size; si++) {
+        if (si >= ifmt_ctx->nb_streams ||
+            ifmt_ctx->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE)
+            stream_mapping[si] = -1;
+    }
+    if (need_embedded) {
+        if (old_slot >= 0)
+            old_ist = input_streams[old_slot];
+        input_streams[slot] = new_ist;
+        stream_mapping[target_index] = slot;
+        new_ist = NULL; /* 所有权已交给 input_streams */
+    } else if (old_slot >= 0) {
+        old_ist = input_streams[old_slot];
+        input_streams[old_slot] = NULL;
+    }
+
+    old_ass = fg->ass;
+    old_sf = fg->sub_frame;
+    /* 字幕 buffer 源当前指针若指向旧 PGS 的 display_frame，必须先脱钩回空白帧，
+     * 否则 free_subtitle_frame(old_sf) 释放 display_frame 后，视频线程下一帧仍会
+     * 对悬空指针调用 av_frame_free（堆损坏/double free）。若指向旧 ASS 自行分配的帧，
+     * 则在这里一并释放，避免泄漏。 */
+    if (fg->subtitle_frame && fg->subtitle_empty_frame) {
+        AVFrame *cur_sub = *fg->subtitle_frame;
+        AVFrame *empty_sub = *fg->subtitle_empty_frame;
+        if (cur_sub && cur_sub != empty_sub) {
+            if (!(old_sf && cur_sub == old_sf->display_frame))
+                av_frame_free(fg->subtitle_frame);
+        }
+        *fg->subtitle_frame = empty_sub;
+    }
+    fg->ass = new_ass;
+    fg->sub_frame = new_sf;
+    fg->subtitle_dec_ctx = need_embedded ? input_streams[slot]->dec_ctx : NULL;
+    fg->subtitle_stream_index = need_embedded ? target_index : -1;
+    if (sub_frame_io)
+        *sub_frame_io = new_sf;
+
+    if (fg->sub_lock_init)
+        pthread_mutex_unlock(&fg->sub_lock);
+
+    if (old_ass)
+        hs_free_ass_context(old_ass);
+    if (old_sf)
+        free_subtitle_frame(old_sf);
+    if (old_ist)
+        hs_free_subtitle_input_stream(old_ist);
+    if (new_ist)
+        hs_free_subtitle_input_stream(new_ist);
+
+    av_log(NULL, AV_LOG_INFO,
+           "hot_switch: in-place subtitle switch ok target=%d ext='%s' slot=%d\n",
+           target_index, ext_path, slot);
+    return 0;
+}
+
 
 OutputStream *add_output_stream_cup(AVFormatContext *oc,  int output_stream_index,bool hw,int codec_type,enum AVCodecID codec_id,OutputStream **output_streams )
 {
@@ -257,6 +523,171 @@ OutputStream *add_output_stream_cup(AVFormatContext *oc,  int output_stream_inde
  *
  **/
 
+/* 热切换续播：向指定方向 seek 后读出首个视频包，返回其实际时间戳（微秒）。
+ * Matroska 等容器的公开索引可能尚未解析完整，直接探测一次更可靠。 */
+static int hs_probe_video_keyframe_ts(AVFormatContext *ic, int video_index,
+                                      int64_t target_us, int backward, int64_t *out_us)
+{
+  if (!ic || !out_us || video_index < 0 || video_index >= (int)ic->nb_streams)
+    return AVERROR(EINVAL);
+  int ret;
+  if (backward)
+    ret = avformat_seek_file(ic, -1, INT64_MIN, target_us, target_us, 0);
+  else
+    ret = avformat_seek_file(ic, -1, target_us, target_us, INT64_MAX, 0);
+  if (ret < 0)
+    return ret;
+  AVPacket *tmp = av_packet_alloc();
+  if (!tmp)
+    return AVERROR(ENOMEM);
+  *out_us = AV_NOPTS_VALUE;
+  for (int tries = 0; tries < 200; tries++) {
+    ret = av_read_frame(ic, tmp);
+    if (ret < 0)
+      break;
+    if (tmp->stream_index == video_index) {
+      int64_t pts = tmp->pts != AV_NOPTS_VALUE ? tmp->pts : tmp->dts;
+      if (pts != AV_NOPTS_VALUE) {
+        *out_us = av_rescale_q(pts, ic->streams[video_index]->time_base, AV_TIME_BASE_Q);
+        av_packet_unref(tmp);
+        ret = 0;
+        break;
+      }
+    }
+    av_packet_unref(tmp);
+  }
+  av_packet_free(&tmp);
+  if (*out_us == AV_NOPTS_VALUE)
+    return ret < 0 ? ret : AVERROR_STREAM_NOT_FOUND;
+  return 0;
+}
+
+
+/* 热切换：音频原地切换。
+ * 视频/字幕/Logo 滤镜、输出封装和 RTSP 连接全部保持不变，只暂停音频工作线程，
+ * 替换音频输入解码器与音频滤镜图，再把后续该音轨的包映射到原音频输出槽。
+ * 要求目标音轨为音频、当前代已有音频输出且采样率/声道数一致；否则返回负值由监督线程
+ * 回退到整代软重建。成功后 RTSP 会话不断开、视频帧不中断。 */
+static int hs_try_inplace_audio_switch(AVFormatContext *ifmt_ctx,
+                                       InputStream **input_streams,
+                                       int nb_input_streams,
+                                       OutputStream **output_streams,
+                                       int nb_output_streams,
+                                       int *stream_mapping,
+                                       int stream_mapping_size,
+                                       bool if_hw,
+                                       enum AVHWDeviceType hw_type,
+                                       AVBufferRef **hw_device_ctx,
+                                       int target_index,
+                                       AVThreadMessageQueue **audio_pkt_queue,
+                                       pthread_t *aid,
+                                       bool *has_start_audio_handle,
+                                       HandleAudioThreadArg **arg_ptr,
+                                       AVFilterGraph **afilter_graph,
+                                       AVFilterContext **abuffersrc_ctx,
+                                       AVFilterContext **abuffersink_ctx)
+{
+  if (!ifmt_ctx || !input_streams || !output_streams || !stream_mapping ||
+      !audio_pkt_queue || !aid || !has_start_audio_handle || !arg_ptr)
+    return -1;
+  if (!*has_start_audio_handle || !*arg_ptr || !(*arg_ptr)->dec_ctx)
+    return -2;
+  if (target_index < 0 || target_index >= stream_mapping_size)
+    return -3;
+
+  int a_slot = -1;
+  for (int oi = 0; oi < nb_output_streams; oi++) {
+    if (output_streams[oi] && output_streams[oi]->enc_ctx &&
+        output_streams[oi]->enc_ctx->codec_type == AVMEDIA_TYPE_AUDIO) {
+      a_slot = oi;
+      break;
+    }
+  }
+  if (a_slot < 0 || a_slot >= nb_input_streams)
+    return -4;
+
+  int old_in = -1;
+  for (int i = 0; i < stream_mapping_size; i++) {
+    if (stream_mapping[i] == a_slot &&
+        ifmt_ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+      old_in = i;
+      break;
+    }
+  }
+  if (old_in < 0 || old_in == target_index)
+    return -5;
+  if (stream_mapping[target_index] >= 0)
+    return -6; /* 目标流已被视频/字幕等占用 */
+
+  AVStream *nst = ifmt_ctx->streams[target_index];
+  if (!nst || nst->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
+    return -7;
+  AVCodecContext *enc = output_streams[a_slot]->enc_ctx;
+  if (!enc || nst->codecpar->sample_rate != enc->sample_rate)
+    return -8;
+  if (nst->codecpar->channels > 0 && enc->channels > 0 &&
+      nst->codecpar->channels != enc->channels)
+    return -9;
+  if (!avcodec_find_decoder(nst->codecpar->codec_id))
+    return -10;
+
+  /* 先停音频工作线程；err_recv=EOF 会放完队列再退出 */
+  if (*audio_pkt_queue)
+    av_thread_message_queue_set_err_recv(*audio_pkt_queue, AVERROR_EOF);
+  if (pthread_join(*aid, NULL) != 0)
+    return -11;
+  *has_start_audio_handle = false;
+  if (*audio_pkt_queue)
+    av_thread_message_queue_set_err_recv(*audio_pkt_queue, 0);
+
+  if (afilter_graph && *afilter_graph) {
+    avfilter_graph_free(afilter_graph);
+  }
+  if (abuffersrc_ctx) *abuffersrc_ctx = NULL;
+  if (abuffersink_ctx) *abuffersink_ctx = NULL;
+
+  InputStream *old_ist = input_streams[a_slot];
+  if (old_ist) {
+    if (old_ist->dec_ctx)
+      avcodec_free_context(&old_ist->dec_ctx);
+    av_freep(&old_ist);
+    input_streams[a_slot] = NULL;
+  }
+
+  add_input_stream_cuda(ifmt_ctx, target_index, a_slot, if_hw, hw_type,
+                        hw_device_ctx, input_streams);
+  InputStream *nist = input_streams[a_slot];
+  if (!nist || !nist->dec_ctx)
+    return -12;
+  /* 新音轨从当前包重新建立控速基准，不影响视频既有基准 */
+  nist->rate_anchored = false;
+  nist->dts = 0;
+  nist->pts = 0;
+
+  stream_mapping[old_in] = -1;
+  stream_mapping[target_index] = a_slot;
+
+  HandleAudioThreadArg *arg = *arg_ptr;
+  arg->dec_ctx = nist->dec_ctx;
+  arg->enc_ctx = &output_streams[a_slot]->enc_ctx;
+  arg->out_stream_index = a_slot;
+  arg->stream_mapping = stream_mapping;
+  arg->input_streams = input_streams;
+  arg->output_streams = output_streams;
+  arg->filter_graph = afilter_graph;
+  arg->buffersrc_ctx = abuffersrc_ctx;
+  arg->buffersink_ctx = abuffersink_ctx;
+  arg->audio_pkt_queue = audio_pkt_queue;
+
+  if (pthread_create(aid, NULL, filter_audio_codec_thread_func, arg) != 0)
+    return -13;
+  *has_start_audio_handle = true;
+  av_log(NULL, AV_LOG_INFO,
+         "hot_switch: in-place audio switch old=%d new=%d (rtsp kept alive)\n",
+         old_in, target_index);
+  return 0;
+}
+
 int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index, const int audio_index,const int subtitle_index,const char *subtitle_file_path,AVFrame **logo_frame,const char *rtsp_push_path,bool if_hw,bool if_logo_fade,uint64_t duration_frames,uint64_t interval_frames,uint64_t present_frames,TaskHandleProcessInfo *task_handle_process_info){
   printf("&&&&&&&&&&&&&&&&&&&&&&&&&&\n");
   /*函数内全局输入输出流数组&流数目
@@ -299,6 +730,8 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
 
   /*初始化滤镜描述*/
   FilterGraph *filter_graph_des = av_mallocz(sizeof(*filter_graph_des));
+  pthread_mutex_init(&filter_graph_des->sub_lock, NULL);
+  filter_graph_des->sub_lock_init = 1;
   filter_graph_des->subtitle_path=av_mallocz(strlen(subtitle_file_path)+1);
 
   filter_graph_des->current_frame_pts=0;
@@ -339,7 +772,8 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
 
 
   int ret;
-  /*初始化logo帧的buffer空间*/               
+  bool output_header_written = false;
+  /*初始化logo帧的buffer空间*/
   ret=av_frame_get_buffer(new_logo_frame, 1) ;
   if (ret<0){
     printf("Error: fill new logo frame failed:%d \n",ret);
@@ -396,6 +830,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
 
   bool has_start_video_handle=false;
   bool has_start_audio_handle=false;
+  HandleAudioThreadArg *audio_thread_arg = NULL;
 
   //缓冲队列不宜过大，最好与帧率匹配 
   ret=av_thread_message_queue_alloc(video_pkt_queue, 120, sizeof(AVPacket **));
@@ -431,7 +866,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
   /*解码Context和编码Context
   */
   AVCodecContext *dec_ctx= NULL,*enc_ctx= NULL;
-  enum AVHWDeviceType type;
+  enum AVHWDeviceType type = AV_HWDEVICE_TYPE_NONE;
 
 
 
@@ -468,7 +903,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
    * */
 
 
-  av_log_set_level(AV_LOG_DEBUG);
+  av_log_set_level(getenv("PS_QUIET_LOG") ? AV_LOG_INFO : AV_LOG_DEBUG);
 
 
   /*设置帧处理函数
@@ -523,6 +958,52 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
   /*打印视频流信息
   */ 
   av_dump_format(ifmt_ctx, 0, video_file_path, 0);
+
+  /* 热切换续播：仅当控制块显式给了 resume_seek_ms（>0）时才 seek，
+   * 普通任务该字段恒为 0，输入打开与读取流程与此前完全一致。 */
+  if (task_handle_process_info && task_handle_process_info->control &&
+      task_handle_process_info->control->resume_seek_ms > 0) {
+    int64_t seek_ms = task_handle_process_info->control->resume_seek_ms;
+    if (ifmt_ctx->duration > 0 && ifmt_ctx->duration != AV_NOPTS_VALUE &&
+        seek_ms * 1000 > ifmt_ctx->duration - 500000) {
+      seek_ms = ifmt_ctx->duration / 1000 - 500;
+      if (seek_ms < 0) seek_ms = 0;
+    }
+    int64_t target = seek_ms * 1000; /* AV_TIME_BASE 单位（微秒） */
+    /* 关键帧对齐续播：探测目标前后最近的关键帧，选跳转量更小的一侧。
+     * 固定向后会在长 GOP 片源上倒退数秒（进度卡住并重播旧内容），固定向前又可能跳过一大段。
+     * 先探测前一关键帧；若倒退超过 1s，再探测下一关键帧并取更近者。 */
+    int seek_backward = 1;
+    int64_t back_ts = AV_NOPTS_VALUE, fwd_ts = AV_NOPTS_VALUE;
+    if (video_index >= 0 && video_index < (int)ifmt_ctx->nb_streams) {
+      if (hs_probe_video_keyframe_ts(ifmt_ctx, video_index, target, 1, &back_ts) == 0 &&
+          back_ts != AV_NOPTS_VALUE && target >= back_ts && target - back_ts > 1000000) {
+        if (hs_probe_video_keyframe_ts(ifmt_ctx, video_index, target, 0, &fwd_ts) == 0 &&
+            fwd_ts != AV_NOPTS_VALUE && fwd_ts >= target &&
+            (fwd_ts - target) < (target - back_ts)) {
+          seek_backward = 0;
+        }
+      } else if (back_ts == AV_NOPTS_VALUE) {
+        if (hs_probe_video_keyframe_ts(ifmt_ctx, video_index, target, 0, &fwd_ts) == 0 &&
+            fwd_ts != AV_NOPTS_VALUE && fwd_ts >= target)
+          seek_backward = 0;
+      }
+    }
+    if (seek_backward)
+      ret = avformat_seek_file(ifmt_ctx, -1, INT64_MIN, target, target, 0);
+    else
+      ret = avformat_seek_file(ifmt_ctx, -1, target, target, INT64_MAX, 0);
+    if (ret < 0)
+      ret = av_seek_frame(ifmt_ctx, -1, target, seek_backward ? AVSEEK_FLAG_BACKWARD : 0);
+    if (ret < 0)
+      ret = avformat_seek_file(ifmt_ctx, -1, INT64_MIN, target, INT64_MAX, 0);
+    if (ret < 0)
+      av_log(NULL, AV_LOG_WARNING, "resume seek to %" PRId64 " ms failed: %d\n", seek_ms, ret);
+    else
+      av_log(NULL, AV_LOG_INFO, "resume seek to %" PRId64 " ms ok (%s keyframe, back=%" PRId64 " fwd=%" PRId64 ")\n",
+             seek_ms, seek_backward ? "prev" : "next", back_ts, fwd_ts);
+    avformat_flush(ifmt_ctx);
+  }
   // ret=handle_seek(ifmt_ctx,task_handle_process_info->control );
 
   //task_handle_process_info->control->subtitle_time_offset+=task_handle_process_info->control->seek_time*1000;
@@ -927,6 +1408,22 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
       } 
 
     }}
+
+    /* 热切换：预留一个字幕输入流空槽，保证初始未选字幕（subtitle_index=-1）
+     * 的任务后续也能原地切到内嵌字幕，而无需 realloc input_streams 使视频线程
+     * 缓存的数组指针失效。 */
+    {
+      bool has_sub_slot = false;
+      for (int si = 0; si < nb_input_streams; si++) {
+        if (input_streams[si] && input_streams[si]->st &&
+            input_streams[si]->st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+          has_sub_slot = true;
+          break;
+        }
+      }
+      if (!has_sub_slot)
+        GROW_ARRAY(input_streams, nb_input_streams);
+    }
     //打印输出流信息
     av_dump_format(ofmt_ctx, 0, rtsp_push_path, 1);
     //打开输出流文件
@@ -945,6 +1442,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
       av_log(ofmt_ctx,AV_LOG_ERROR, "Error occurred when opening output file %d \n", ret);
       goto end;
     }
+    output_header_written = true;
 
     /* 提前初始化动态文本字幕渲染器，避免首条字幕早于首个视频解码帧时 ass 仍为 NULL */
     if (filter_graph_des->subtitle_stream_index >= 0 && !filter_graph_des->sub_frame) {
@@ -966,6 +1464,15 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
 
     AVPacket *queue_video_pkt,*queue_audio_pkt;
 
+    /* 热切换续播：seek 后可能落回更早的关键帧，控速基准改为「首包 pts 对齐当前时刻」，
+     * 否则 rate_emu 会按绝对 pts 等待（续播 60s 就干等 60s）或快进追赶。普通任务保持原逻辑。 */
+    bool resume_rate_reanchor = task_handle_process_info && task_handle_process_info->control &&
+                                task_handle_process_info->control->resume_seek_ms > 0;
+    for (i = 0; i < nb_input_streams; i++) {
+      if (input_streams && input_streams[i])
+        input_streams[i]->rate_anchored = !resume_rate_reanchor;
+    }
+
     //bool retry =true;
 
 
@@ -974,6 +1481,97 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
     //循环读取packet,直到接到任务取消信号
 
     while (!task_handle_process_info->control->task_cancel) {
+      /* 热切换：音频原地切换请求。
+       * 只替换音频解码链并保持视频/输出/RTSP 连接不变；失败时回报监督线程走整代软重建。 */
+      TaskHandleProcessControl *ctl_audio = task_handle_process_info->control;
+      if (ctl_audio && __atomic_load_n(&ctl_audio->audio_switch_req, __ATOMIC_ACQUIRE)) {
+        int target_audio = __atomic_load_n(&ctl_audio->audio_switch_index, __ATOMIC_RELAXED);
+        __atomic_store_n(&ctl_audio->audio_switch_req, 0, __ATOMIC_RELEASE);
+        int swrc = -1;
+        if (!ctl_audio->task_cancel) {
+          swrc = hs_try_inplace_audio_switch(ifmt_ctx, input_streams, nb_input_streams,
+                                             output_streams, nb_output_streams,
+                                             stream_mapping, stream_mapping_size,
+                                             if_hw, type, hw_device_ctx, target_audio,
+                                             audio_pkt_queue, &aid, &has_start_audio_handle,
+                                             &audio_thread_arg, afilter_graph,
+                                             abuffersrc_ctx, abuffersink_ctx);
+        }
+        if (swrc != 0)
+          av_log(NULL, AV_LOG_WARNING, "hot_switch: in-place audio switch failed (%d), fallback to rebuild\n", swrc);
+        __atomic_store_n(&ctl_audio->audio_switch_ret, swrc, __ATOMIC_RELAXED);
+        __atomic_store_n(&ctl_audio->audio_switch_done, 1, __ATOMIC_RELEASE);
+        if (swrc != 0)
+          continue; /* 由监督线程决定回退 */
+      }
+
+      /* 热切换：字幕原地切换请求。
+       * 只替换字幕解码/渲染上下文，视频编码器、输出封装和 RTSP 发布会话保持不变，
+       * 避免 lalserver 旧订阅者被中途换源导致客户端 HEVC POC 错乱。 */
+      TaskHandleProcessControl *ctl_sub = task_handle_process_info->control;
+      if (ctl_sub && __atomic_load_n(&ctl_sub->sub_switch_req, __ATOMIC_ACQUIRE)) {
+        int target_sub = __atomic_load_n(&ctl_sub->sub_switch_index, __ATOMIC_RELAXED);
+        char sub_path[512] = {0};
+        char sub_charenc[64] = {0};
+        snprintf(sub_path, sizeof(sub_path), "%s", ctl_sub->sub_switch_path);
+        snprintf(sub_charenc, sizeof(sub_charenc), "%s", ctl_sub->sub_switch_charenc);
+        __atomic_store_n(&ctl_sub->sub_switch_req, 0, __ATOMIC_RELEASE);
+        int swrc = -1;
+        if (!ctl_sub->task_cancel) {
+          int enc_w = 0, enc_h = 0;
+          for (int oi = 0; oi < nb_output_streams; oi++) {
+            if (output_streams[oi] && output_streams[oi]->enc_ctx &&
+                output_streams[oi]->enc_ctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+              enc_w = output_streams[oi]->enc_ctx->width;
+              enc_h = output_streams[oi]->enc_ctx->height;
+              break;
+            }
+          }
+          swrc = hs_try_inplace_subtitle_switch(ifmt_ctx, input_streams, nb_input_streams,
+                                                stream_mapping, stream_mapping_size,
+                                                type, hw_device_ctx, filter_graph_des,
+                                                &sub_frame, target_sub, sub_path,
+                                                sub_charenc, enc_w, enc_h);
+        }
+        if (swrc != 0)
+          av_log(NULL, AV_LOG_WARNING, "hot_switch: in-place subtitle switch failed (%d), fallback to rebuild\n", swrc);
+        __atomic_store_n(&ctl_sub->sub_switch_ret, swrc, __ATOMIC_RELAXED);
+        __atomic_store_n(&ctl_sub->sub_switch_done, 1, __ATOMIC_RELEASE);
+        if (swrc != 0)
+          continue;
+      }
+
+      /* 热切换：Logo 原地切换请求。
+       * 主循环只加载新 Logo 帧并原子替换模板帧，再通知视频线程在下一帧前重建滤镜图；
+       * 视频编码器、输出封装和 RTSP 发布会话保持不变。 */
+      TaskHandleProcessControl *ctl_logo = task_handle_process_info->control;
+      if (ctl_logo && __atomic_load_n(&ctl_logo->logo_switch_req, __ATOMIC_ACQUIRE)) {
+        char logo_path[1024] = {0};
+        snprintf(logo_path, sizeof(logo_path), "%s", ctl_logo->logo_switch_path);
+        __atomic_store_n(&ctl_logo->logo_switch_req, 0, __ATOMIC_RELEASE);
+        int lwrc = -1;
+        if (!ctl_logo->task_cancel && logo_path[0]) {
+          AVRational ltb = {0}, lfr = {0};
+          AVFrame *nf = get_frame_from_jpeg_or_png_file2(logo_path, &ltb, &lfr);
+          if (nf) {
+            AVFrame *old = __atomic_exchange_n(filter_graph_des->logo_frame, nf, __ATOMIC_ACQ_REL);
+            if (old && filter_graph_des->logo_retired_count < 64) {
+              filter_graph_des->logo_retired[filter_graph_des->logo_retired_count++] = old;
+            }
+            __atomic_store_n(&filter_graph_des->logo_rebuild_req, 1, __ATOMIC_RELEASE);
+            lwrc = 0;
+            av_log(NULL, AV_LOG_INFO, "hot_switch: in-place logo loaded %dx%d from '%s'\n",
+                   nf->width, nf->height, logo_path);
+          } else {
+            av_log(NULL, AV_LOG_WARNING, "hot_switch: in-place logo load failed: '%s'\n", logo_path);
+          }
+        }
+        __atomic_store_n(&ctl_logo->logo_switch_ret, lwrc, __ATOMIC_RELAXED);
+        __atomic_store_n(&ctl_logo->logo_switch_done, 1, __ATOMIC_RELEASE);
+        if (lwrc != 0)
+          continue;
+      }
+
       /*处理控制速度
       */
 
@@ -986,10 +1584,24 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
         for (i = 0; i < nb_input_streams; i++) {
           //  for(i=0;i<1;i++){
           ist = input_streams[i];
+          if (!ist)
+            continue;
+          if (!ist->rate_anchored)
+            continue; /* 热切换新代：等首包到来后再按首包 pts 建控速基准 */
           int64_t pts=av_rescale_q(ist->dts, ist->st->time_base, AV_TIME_BASE_Q);
           //此处的当前packet的pts时间要选择dts，不然会出现卡帧情况;
           int64_t current_timestap=av_gettime_relative();
           int64_t now = current_timestap-ist->start;
+          /* 输入抖动/网络停顿恢复后，若落后或超前墙钟超过 5s，重新对齐控速基准，
+           * 避免主循环为追进度把十几秒内容瞬间灌给编码器/RTSP（客户端表现为快进/卡顿）。 */
+          int64_t rate_lag = now - pts;
+          if (rate_lag > 5 * (int64_t)AV_TIME_BASE || rate_lag < -5 * (int64_t)AV_TIME_BASE) {
+            av_log(NULL, AV_LOG_WARNING,
+                   "rate_emu resync stream %d: lag=%" PRId64 "ms, reset pacing anchor\n",
+                   i, rate_lag / 1000);
+            ist->start = current_timestap - pts;
+            now = pts;
+          }
           //printf("&&&&&&&&&&& %d %"PRId64" %"PRId64"  %"PRId64" %d \n",i,pts,now,ist->start,pts-now);
           //
           //
@@ -1104,6 +1716,12 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
           if (pkt != NULL && pkt->dts != AV_NOPTS_VALUE) {
             //ist->next_dts = ist->dts = av_rescale_q(pkt->dts, in_stream->time_base, AV_TIME_BASE_Q);
             ist->next_dts = ist->dts =pkt->dts;}
+          if (!ist->rate_anchored) {
+            int64_t first_pts_us = (pkt && pkt->dts != AV_NOPTS_VALUE)
+                ? av_rescale_q(pkt->dts, ist->st->time_base, AV_TIME_BASE_Q) : 0;
+            ist->start = av_gettime_relative() - first_pts_us;
+            ist->rate_anchored = true;
+          }
           ist->next_pts = ist->pts =pkt->pts;
           //ist->next_pts = ist->pts = av_rescale_q(pkt->pts, in_stream->time_base, AV_TIME_BASE_Q);            }
         }
@@ -1116,7 +1734,9 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
           //处理视频解编码
           if(ifmt_ctx->streams[pkt->stream_index]->codecpar->codec_type==AVMEDIA_TYPE_VIDEO){
 
-            task_handle_process_info->pass_duration=av_rescale_q(pkt->pts,ifmt_ctx->streams[pkt->stream_index]->time_base,AV_TIME_BASE_Q);
+            int64_t cur_pos_us = av_rescale_q(pkt->pts,ifmt_ctx->streams[pkt->stream_index]->time_base,AV_TIME_BASE_Q);
+            if (cur_pos_us > task_handle_process_info->pass_duration)
+              task_handle_process_info->pass_duration = cur_pos_us;
             task_handle_process_info->handled_rate=(float)task_handle_process_info->pass_duration/(float)task_handle_process_info->total_duration;
 
 
@@ -1278,6 +1898,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
               handle_arg->afilter_desrc=afilters_descr;
               //handle_arg->video_pkt_queue=video_pkt_queue;
               handle_arg->audio_pkt_queue=audio_pkt_queue;
+              audio_thread_arg=handle_arg;
 
               for(int i=0;i<DEFAULT_AUDIO_THREADS;i++){
                 ret=pthread_create(&aid,NULL,filter_audio_codec_thread_func,handle_arg);
@@ -1370,7 +1991,15 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
               av_packet_rescale_ts(pkt,input_streams[stream_mapping[pkt->stream_index]]->st->time_base,AV_TIME_BASE_Q);
               }
               */
-            ret=(*handle_subtitle_codec)(pkt,sub_frame,input_streams[stream_mapping[pkt->stream_index]]->dec_ctx,ifmt_ctx,stream_mapping,input_streams,output_streams,filter_graph_des->ass );
+            int sub_slot = stream_mapping[pkt->stream_index];
+            if (sub_slot < 0 || sub_slot >= nb_input_streams || !input_streams[sub_slot]) {
+              continue;
+            }
+            if (filter_graph_des->sub_lock_init)
+              pthread_mutex_lock(&filter_graph_des->sub_lock);
+            ret=(*handle_subtitle_codec)(pkt,filter_graph_des->sub_frame,input_streams[sub_slot]->dec_ctx,ifmt_ctx,stream_mapping,input_streams,output_streams,filter_graph_des->ass );
+            if (filter_graph_des->sub_lock_init)
+              pthread_mutex_unlock(&filter_graph_des->sub_lock);
 
 
             if (ret == AVERROR(EAGAIN)) {
@@ -1415,6 +2044,8 @@ end:
 
       av_frame_free(&frame);
       av_frame_free(&new_logo_frame);
+      for (int ri = 0; ri < filter_graph_des->logo_retired_count; ri++)
+        av_frame_free(&filter_graph_des->logo_retired[ri]);
       av_log(NULL,AV_LOG_INFO,"free frame & new_logo_frame:  \n");
       if(sub_frame)
         free_subtitle_frame(sub_frame);
@@ -1427,7 +2058,9 @@ end:
       /* close output：必须先写 trailer（FLV 会写 EOS tag，需要 pb），再关 AVIO。
        * 顺序反了会在 flv_write_trailer -> avio_w8(pb=NULL) 崩溃。 */
       if (ofmt_ctx) {
-        if (ofmt_ctx->pb && !(ofmt->flags & AVFMT_NOFILE))
+        /* RTSP muxer 带 AVFMT_NOFILE，但必须调 write_trailer 才会发 TEARDOWN 并关闭
+         * rtsp_hd 连接；否则 lal 侧发布会话残留，下一代会因 stream already exist 失败。 */
+        if (output_header_written)
           av_write_trailer(ofmt_ctx);
         if (ofmt_ctx->pb)
           avio_closep(&ofmt_ctx->pb);
@@ -1452,7 +2085,8 @@ end:
 
       av_log(NULL,AV_LOG_INFO,"free dec_ctx total: %d \n",nb_input_streams);
       for(int i=0;i<nb_input_streams;i++){
-
+        if (!input_streams[i] || !input_streams[i]->dec_ctx)
+          continue;
 
         //av_buffer_unref(&input_streams[i]->dec_ctx->hw_frames_ctx);
 
@@ -1556,6 +2190,10 @@ end:
 
       av_freep(input_streams);
       av_freep(output_streams);
+      if (audio_thread_arg) {
+        av_free(audio_thread_arg);
+        audio_thread_arg = NULL;
+      }
 
 
       //if (ret < 0 && ret != AVERROR_EOF) {
@@ -1746,6 +2384,22 @@ int all_subtitle_logo_native_video_codec_thread_func(HandleVideoThreadArg *arg )
 
             //printf("frame_pict_type:%d \n", pkt->flags);
 
+            /* 热切换 Logo：新 Logo 尺寸可能变化，必须在下一帧送入滤镜前释放并重建滤镜图；
+             * 视频编码器/输出/RTSP 会话保持不变。 */
+            if (__atomic_load_n(&filter_graph_des->logo_rebuild_req, __ATOMIC_ACQUIRE)) {
+              __atomic_store_n(&filter_graph_des->logo_rebuild_req, 0, __ATOMIC_RELEASE);
+              if (*filter_graph) {
+                avfilter_graph_free(filter_graph);
+                *mainsrc_ctx = NULL;
+                *logo_ctx = NULL;
+                *subtitle_ctx = NULL;
+                *resultsink_ctx = NULL;
+                filter_graph_des->sub_buf_w = 0;
+                filter_graph_des->sub_buf_h = 0;
+                av_log(NULL, AV_LOG_INFO, "hot_switch: video filter graph rebuilt for logo switch\n");
+              }
+            }
+
             //处理视频滤镜 
             //这两个变量在本文里没有用的，只是要传进去。
             AVFilterInOut *inputs, *cur, *outputs;
@@ -1765,7 +2419,7 @@ int all_subtitle_logo_native_video_codec_thread_func(HandleVideoThreadArg *arg )
             const char *logo_src_name    = "buffer@logo_src";
             const char *sub_src_name     = "buffer@sub_src";
             const char *result_sink_name = "buffersink@out";
-            logo_frame=*(filter_graph_des->logo_frame);
+            logo_frame=__atomic_load_n(filter_graph_des->logo_frame, __ATOMIC_ACQUIRE);
             if(  *filter_graph==NULL ){
               AVFilterGraph *filter_graph_point;
 
@@ -1936,6 +2590,8 @@ int all_subtitle_logo_native_video_codec_thread_func(HandleVideoThreadArg *arg )
               /*处理外挂ass,srt 字幕
                *
                * 初始化AssContext*/
+              if (filter_graph_des->sub_lock_init)
+                pthread_mutex_lock(&filter_graph_des->sub_lock);
 
               if (filter_graph_des->subtitle_path!=NULL&&strcmp(filter_graph_des->subtitle_path,"")>0&&filter_graph_des->ass==NULL){
 
@@ -1975,6 +2631,8 @@ int all_subtitle_logo_native_video_codec_thread_func(HandleVideoThreadArg *arg )
                 /* 正常情况下已在主循环前初始化；这里兜底（例如外部字幕为空但流内有字幕轨） */
                 init_dynamic_subtitle_ass(filter_graph_des, (*enc_ctx)->width, (*enc_ctx)->height);
               }
+              if (filter_graph_des->sub_lock_init)
+                pthread_mutex_unlock(&filter_graph_des->sub_lock);
             }
 
 
@@ -2036,6 +2694,8 @@ int all_subtitle_logo_native_video_codec_thread_func(HandleVideoThreadArg *arg )
                 }
                 //处理text字幕
                 //if (filter_graph_des->subtitle_path!=NULL&&strcmp(filter_graph_des->subtitle_path,"")>0&&filter_graph_des->ass!=NULL){
+                if (filter_graph_des->sub_lock_init)
+                  pthread_mutex_lock(&filter_graph_des->sub_lock);
                 if (filter_graph_des->ass!=NULL){
                   //printf("subtite frame pts:%s %s \n", av_ts2str(s_frame_pts),av_ts2str(av_rescale_q(filter_graph_des->subtitle_time_offset*1000,AV_TIME_BASE_Q,dec_ctx->time_base)));
                   bool if_empty_subtitle=*(filter_graph_des->subtitle_frame)==*(filter_graph_des->subtitle_empty_frame)?true:false;
@@ -2095,6 +2755,8 @@ int all_subtitle_logo_native_video_codec_thread_func(HandleVideoThreadArg *arg )
                 av_freep(&subtitle_buffersrc_par);
 
                 ret = av_buffersrc_add_frame_flags(*subtitle_ctx, sub_out,AV_BUFFERSRC_FLAG_KEEP_REF);
+                if (filter_graph_des->sub_lock_init)
+                  pthread_mutex_unlock(&filter_graph_des->sub_lock);
                 if(getenv("PGSDBG"))
                   fprintf(stderr,"PGSDBG add empty=%d frame=%dx%d ret=%d\n",sub_is_empty,sub_out->width,sub_out->height,ret);
 

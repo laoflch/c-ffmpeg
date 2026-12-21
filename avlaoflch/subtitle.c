@@ -744,33 +744,47 @@ printf("blend_row %d %d %d \n",overlay_ctx->blend_row[0],overlay_ctx->blend_row[
 
 void free_subtitle_frame(SubtitleFrame *subtitle_frame){
     if(subtitle_frame){
-        if (subtitle_frame->sub_frame){
-            av_frame_unref(subtitle_frame->sub_frame);
-
-
+        if (subtitle_frame->lock_initialized) {
+            pthread_mutex_lock(&subtitle_frame->lock);
+        }
+        int alias_in_q = 0;
+        int count = subtitle_frame->q_count;
+        if (count < 0) count = 0;
+        if (count > SUB_CUE_MAX) count = SUB_CUE_MAX;
+        for (int i = 0; i < count; i++) {
+            if (subtitle_frame->q_frame[i] == subtitle_frame->sub_frame)
+                alias_in_q = 1;
+            av_frame_free(&subtitle_frame->q_frame[i]);
+            subtitle_frame->q_pts[i] = 0;
+            subtitle_frame->q_end[i] = 0;
+        }
+        subtitle_frame->q_count = 0;
+        if (subtitle_frame->sub_frame && !alias_in_q) {
             av_frame_free(&(subtitle_frame->sub_frame));
         }
-
+        subtitle_frame->sub_frame = NULL;
+        if (subtitle_frame->display_frame) {
+            av_frame_free(&subtitle_frame->display_frame);
+        }
+        if (subtitle_frame->lock_initialized) {
+            pthread_mutex_unlock(&subtitle_frame->lock);
+            pthread_mutex_destroy(&subtitle_frame->lock);
+        }
         av_free(subtitle_frame) ;
-
     }
 }
 
 SubtitleFrame *alloc_subtitle_frame(){
-
-
-    SubtitleFrame *subtitle_frame=av_malloc(sizeof(*subtitle_frame));
-
-
+    /* 必须清零：q_count/q_frame 等字段若为随机值，PGS 第一条字幕入队时就会越界写/释放野指针 */
+    SubtitleFrame *subtitle_frame=av_mallocz(sizeof(*subtitle_frame));
+    if (!subtitle_frame)
+        return NULL;
     subtitle_frame->sub_frame=NULL;
-
-    //if(subtitle_frame){
-
-      return subtitle_frame;
-
-    //}
-    
-
+    subtitle_frame->display_frame=NULL;
+    subtitle_frame->q_count=0;
+    pthread_mutex_init(&subtitle_frame->lock, NULL);
+    subtitle_frame->lock_initialized = 1;
+    return subtitle_frame;
 }
 
 image_t *gen_image(int width, int height)

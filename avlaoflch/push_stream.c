@@ -627,151 +627,134 @@ output_streams[out_pkt->stream_index]->pkt=av_packet_alloc();
 
 int simple_subtitle_codec_func(AVPacket *pkt,SubtitleFrame *subtitle_frame,AVCodecContext *sub_condec_ctx,AVFormatContext *fmt_ctx,int *stream_mapping,InputStream **input_streams,OutputStream **output_streams,AssContext *ass){
 
-//AVFrame *frame;
+  if(pkt==NULL)
+      return 1;
 
-  if(pkt!=NULL){
+  AVSubtitle subtitle;
+  memset(&subtitle, 0, sizeof(subtitle));
+  int got_frame = 0;
+  int ret = avcodec_decode_subtitle2(sub_condec_ctx, &subtitle, &got_frame, pkt);
+  if (ret < 0) {
+      fprintf(stderr, "Error decoding subtitle packet %d\n", ret);
+      av_packet_unref(pkt);
+      return 1;
+  }
 
-      AVSubtitle subtitle;
+  if (got_frame > 0) {
+      if (subtitle.format == 0) {
+          /* 位图字幕（PGS 等）：每条 cue 转成 YUVA420P 小图入队，由视频线程按 pts 挑选 */
+          if (subtitle.num_rects > 0) {
+              for (size_t i = 0; i < subtitle.num_rects; i++) {
+                  AVSubtitleRect *sub_rect = subtitle.rects[i];
+                  if (!sub_rect || sub_rect->w <= 0 || sub_rect->h <= 0 || !sub_rect->data[0])
+                      continue;
 
-      int got_frame;
- 
-      //printf("dec time base:{%d %d}",sub_condec_ctx->time_base.den,sub_condec_ctx->time_base.num);
-      int ret = avcodec_decode_subtitle2(sub_condec_ctx, &subtitle,&got_frame,pkt);
-      if (ret < 0) {
-          fprintf(stderr, "Error sending a packet for decoding %d \n",ret);
-          return 1;
-      }
-     printf("got_frame:%d\n",got_frame);
+                  /* PGS 等位图字幕：解码器有时不给 pts（AV_NOPTS_VALUE），此时必须回退到包时间 */
+                  int64_t sub_pts = subtitle.pts;
+                  if (sub_pts <= 0) {
+                      sub_pts = av_rescale_q(pkt->pts, fmt_ctx->streams[pkt->stream_index]->time_base, AV_TIME_BASE_Q);
+                  }
+                  if (sub_pts <= 0)
+                      continue;
 
-    if (ret >= 0&&got_frame>0) {
- printf("subtitle fromat:%d\n",subtitle.format);
-      if(subtitle.format==0){
-//printf("1 pts:%"PRId64" pkt pts:%"PRId64" start:%"PRId64" end:%"PRId64"\n",subtitle.pts,pkt->pts,subtitle.start_display_time,subtitle.end_display_time);
+                  /* 每条字幕独立成帧入队：解码比编码快，旧条目还在等待显示 */
+                  AVFrame *nf = av_frame_alloc();
+                  if (!nf)
+                      continue;
+                  nf->width = sub_rect->w;
+                  nf->height = sub_rect->h;
+                  nf->format = AV_PIX_FMT_YUVA420P;
+                  ret = av_frame_get_buffer(nf, 0);
+                  if (ret < 0) {
+                      fprintf(stderr, "Error: alloc subtitle frame %dx%d failed: %d\n", sub_rect->w, sub_rect->h, ret);
+                      av_frame_free(&nf);
+                      continue;
+                  }
 
- printf("num_rects:%d\n",subtitle.num_rects);
-        if(subtitle.num_rects>0){
-        for(size_t i=0;i<subtitle.num_rects;i++){
-          AVSubtitleRect *sub_rect=subtitle.rects[i];
+                  /* PGS 解码输出固定为 PAL8：data[0]=像素索引，data[1]=调色板 */
+                  struct SwsContext *sws_ctx = sws_getContext(sub_rect->w, sub_rect->h, AV_PIX_FMT_PAL8,
+                                                              sub_rect->w, sub_rect->h, AV_PIX_FMT_YUVA420P,
+                                                              SWS_BILINEAR, NULL, NULL, NULL);
+                  if (!sws_ctx) {
+                      fprintf(stderr, "Error: sws_getContext PAL8->YUVA420P failed (%dx%d)\n", sub_rect->w, sub_rect->h);
+                      av_frame_free(&nf);
+                      continue;
+                  }
+                  sws_scale(sws_ctx, (const uint8_t * const *)sub_rect->data, sub_rect->linesize,
+                            0, sub_rect->h, nf->data, nf->linesize);
+                  sws_freeContext(sws_ctx);
+                  nf->pts = sub_pts;
 
-          /* PGS 等位图字幕：解码器有时不给 pts（AV_NOPTS_VALUE），此时必须回退到包时间 */
-          int64_t sub_pts = subtitle.pts;
-          if (sub_pts <= 0) {
-              sub_pts = av_rescale_q(pkt->pts, fmt_ctx->streams[pkt->stream_index]->time_base, AV_TIME_BASE_Q);
-          }
-          if (sub_pts <= 0)
-              continue;
-
-          /* 每条字幕独立成帧入队，不能复用同一帧：解码比编码快，旧条目还在等待显示 */
-          AVFrame *nf=av_frame_alloc();
-          nf->width=sub_rect->w;
-          nf->height=sub_rect->h;
-          nf->format=AV_PIX_FMT_YUVA420P;
-          ret=av_frame_get_buffer(nf, 0);
-          if (ret<0){
-              printf("Error: fill new subtitle frame failed:%d \n",ret);
-              av_frame_free(&nf);
-              continue;
-          }
-
-          struct SwsContext *sws_ctx= sws_getContext(sub_rect->w,sub_rect->h,AV_PIX_FMT_PAL8,sub_rect->w , sub_rect->h,AV_PIX_FMT_YUVA420P,SWS_BILINEAR,NULL,NULL,NULL);
-          sws_scale(sws_ctx,(const uint8_t * const)sub_rect->data,sub_rect->linesize,0,sub_rect->h,nf->data,nf->linesize);
-          sws_freeContext(sws_ctx);
-
-          if (subtitle_frame->q_count >= SUB_CUE_MAX){
-              av_frame_free(&subtitle_frame->q_frame[0]);
-              for (int k=1;k<SUB_CUE_MAX;k++){
-                  subtitle_frame->q_frame[k-1]=subtitle_frame->q_frame[k];
-                  subtitle_frame->q_pts[k-1]=subtitle_frame->q_pts[k];
-                  subtitle_frame->q_end[k-1]=subtitle_frame->q_end[k];
+                  if (subtitle_frame) {
+                      pthread_mutex_lock(&subtitle_frame->lock);
+                      if (subtitle_frame->q_count >= SUB_CUE_MAX) {
+                          av_frame_free(&subtitle_frame->q_frame[0]);
+                          for (int k = 1; k < SUB_CUE_MAX; k++) {
+                              subtitle_frame->q_frame[k-1] = subtitle_frame->q_frame[k];
+                              subtitle_frame->q_pts[k-1] = subtitle_frame->q_pts[k];
+                              subtitle_frame->q_end[k-1] = subtitle_frame->q_end[k];
+                          }
+                          subtitle_frame->q_frame[SUB_CUE_MAX-1] = NULL;
+                          subtitle_frame->q_pts[SUB_CUE_MAX-1] = 0;
+                          subtitle_frame->q_end[SUB_CUE_MAX-1] = 0;
+                          subtitle_frame->q_count = SUB_CUE_MAX - 1;
+                      }
+                      int slot = subtitle_frame->q_count++;
+                      subtitle_frame->q_frame[slot] = nf;
+                      subtitle_frame->q_pts[slot] = sub_pts;
+                      subtitle_frame->q_end[slot] = 0;
+                      subtitle_frame->sub_frame = nf;
+                      subtitle_frame->pts = sub_pts;
+                      subtitle_frame->duration = subtitle.end_display_time - subtitle.start_display_time;
+                      subtitle_frame->is_display = 1;
+                      pthread_mutex_unlock(&subtitle_frame->lock);
+                  } else {
+                      av_frame_free(&nf);
+                  }
               }
-              subtitle_frame->q_count=SUB_CUE_MAX-1;
+          } else if (subtitle.num_rects == 0 && subtitle_frame) {
+              /* 清屏包：记录上一条 cue 的结束时间，让视频线程按帧时间撤字幕 */
+              int64_t clear_pts = subtitle.pts;
+              if (clear_pts <= 0) {
+                  clear_pts = av_rescale_q(pkt->pts, fmt_ctx->streams[pkt->stream_index]->time_base, AV_TIME_BASE_Q);
+              }
+              pthread_mutex_lock(&subtitle_frame->lock);
+              subtitle_frame->pts = clear_pts;
+              subtitle_frame->duration = subtitle.end_display_time - subtitle.start_display_time;
+              if (subtitle_frame->q_count > 0)
+                  subtitle_frame->q_end[subtitle_frame->q_count-1] = clear_pts;
+              subtitle_frame->is_display = 0;
+              pthread_mutex_unlock(&subtitle_frame->lock);
           }
-          int slot=subtitle_frame->q_count++;
-          subtitle_frame->q_frame[slot]=nf;
-          subtitle_frame->q_pts[slot]=sub_pts;
-          subtitle_frame->q_end[slot]=0;
-
-          subtitle_frame->sub_frame=nf;
-          subtitle_frame->pts=sub_pts;
-          subtitle_frame->duration=subtitle.end_display_time-subtitle.start_display_time;
-          subtitle_frame->is_display = 1;
-        }
-        
-
-        }else if (subtitle.num_rects==0){
- //printf("3 pts:%"PRId64" pkt pts:%"PRId64" start:%"PRId64" end:%"PRId64"\n",subtitle.pts,pkt->pts,subtitle.start_display_time,subtitle.end_display_time);
-
-           /* if(subtitle.pts<=0){
-                subtitle_frame->pts=av_rescale_q(pkt->pts, fmt_ctx->streams[pkt->stream_index]->time_base, input_streams[stream_mapping[pkt->stream_index]]->dec_ctx->time_base);
-                subtitle_frame->duration=av_rescale_q(pkt->duration, fmt_ctx->streams[pkt->stream_index]->time_base, input_streams[stream_mapping[pkt->stream_index]]->dec_ctx->time_base);
-
-            }else{*/
-
-                int64_t clear_pts = subtitle.pts;
-                if (clear_pts <= 0) {
-                    clear_pts = av_rescale_q(pkt->pts, fmt_ctx->streams[pkt->stream_index]->time_base, AV_TIME_BASE_Q);
-                }
-                subtitle_frame->pts=clear_pts;
-                subtitle_frame->duration=subtitle.end_display_time-subtitle.start_display_time;
-                /* 清屏包同样可能早到：只记录“结束时间”，由显示时按帧时间判断，
-                 * 不要立刻 is_display=0 把字幕提前撤掉。 */
-                if (subtitle_frame->q_count>0)
-                    subtitle_frame->q_end[subtitle_frame->q_count-1]=clear_pts;
-           // }      //if(subtitle_frame->sub_frame){
-                /* 不能 unref：该帧可能仍在队列里等待按时间显示，unref 会把它的
-                 * 缓冲区释放成 w/h=0，后续 overlay 收到空尺寸帧（日志里
-                 * "incoming frame - w: 0 h: 0 fmt: -1"）就再也不会出字幕了。 */
-                //av_frame_free(&(subtitle_frame->sub_frame));
-                //subtitle_frame->sub_frame=NULL;
-            //}
-            subtitle_frame->is_display=0;
-
-
-
-        } 
-      }else if(subtitle.format==1){
-        //ass
-        if (!ass || !ass->track) {
-            av_log(NULL, AV_LOG_DEBUG, "subtitle: ass context not ready, skip text cue\n");
-        } else {
-        int64_t start_time,duration; 
-
-
-        if(subtitle.pts<=0||subtitle.end_display_time==0){
-
-          //处理decodec后subtitle.pts为负值(说明解码的字幕帧不带时间轴信息),用pkt的pts和duration替换
-
-                start_time=av_rescale_q(pkt->pts, fmt_ctx->streams[pkt->stream_index]->time_base, av_make_q(1, 1000));
-                duration   = av_rescale_q(pkt->duration, fmt_ctx->streams[pkt->stream_index]->time_base, av_make_q(1, 1000)); 
-
-        }else{
-                start_time = av_rescale_q(subtitle.pts, AV_TIME_BASE_Q, av_make_q(1, 1000));
-//const int64_t start_time =pkt->pts;
-                      
-                duration   = subtitle.end_display_time;
-
-        }      
-                //printf("2 pts:%"PRId64"  start:%"PRId64" end:%"PRId64"\n",subtitle.pts,start_time,subtitle.end_display_time);
-
-   //const int64_t duration=10000;
-                for (size_t i = 0; i < subtitle.num_rects; i++) {
-                    char *ass_line = subtitle.rects[i]->ass;
-                    if (!ass_line)
-                        break;
-                    if (LIBAVCODEC_VERSION_INT < AV_VERSION_INT(57,25,100))
-                        ass_process_data(ass->track, ass_line, strlen(ass_line));
-                    else
-                        ass_process_chunk(ass->track, ass_line, strlen(ass_line), start_time, duration);
-                }
-        }
-
+      } else if (subtitle.format == 1) {
+          // ass
+          if (!ass || !ass->track) {
+              av_log(NULL, AV_LOG_DEBUG, "subtitle: ass context not ready, skip text cue\n");
+          } else {
+              int64_t start_time, duration;
+              if (subtitle.pts <= 0 || subtitle.end_display_time == 0) {
+                  start_time = av_rescale_q(pkt->pts, fmt_ctx->streams[pkt->stream_index]->time_base, av_make_q(1, 1000));
+                  duration   = av_rescale_q(pkt->duration, fmt_ctx->streams[pkt->stream_index]->time_base, av_make_q(1, 1000));
+              } else {
+                  start_time = av_rescale_q(subtitle.pts, AV_TIME_BASE_Q, av_make_q(1, 1000));
+                  duration   = subtitle.end_display_time;
+              }
+              for (size_t i = 0; i < subtitle.num_rects; i++) {
+                  char *ass_line = subtitle.rects[i]->ass;
+                  if (!ass_line)
+                      break;
+                  if (LIBAVCODEC_VERSION_INT < AV_VERSION_INT(57,25,100))
+                      ass_process_data(ass->track, ass_line, strlen(ass_line));
+                  else
+                      ass_process_chunk(ass->track, ass_line, strlen(ass_line), start_time, duration);
+              }
+          }
       }
   }
-  av_packet_unref(pkt) ;
-  }else{
-      return 1;
-      
-  };
+  if (got_frame > 0)
+      avsubtitle_free(&subtitle);
+  av_packet_unref(pkt);
+  return 0;
 }
 
 /*只使用音频滤镜对不同音频格式进行转换,与不带only的音频滤镜不同的地方就是不预先根据frame_size的大小,对frame进行裁剪,而是通过buffersink设置frame_size自动处理。

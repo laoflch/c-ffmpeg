@@ -628,9 +628,16 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
   int handle_pgs_sub(AVFrame **frame,SubtitleFrame *sub_frame,int64_t pts,AVRational time_base,bool *if_empty_subtitle){
     /* 按当前画面时间从字幕小队列里挑该显示的一条：
      * 解码（demux 预读）比编码快，队列里可能已经有后面几条，
-     * 用 q_pts<=t 过滤掉“还没到时间”的，用 q_end 标记清屏时间。 */
+     * 用 q_pts<=t 过滤掉“还没到时间”的，用 q_end 标记清屏时间。
+     * 解码线程与视频线程并发访问队列，整个挑选/引用过程加锁；返回 display_frame
+     * 的独立引用，避免队列淘汰旧条目时视频线程还在使用已释放的帧。 */
+    if (!frame || !sub_frame || !if_empty_subtitle) {
+      if (if_empty_subtitle) *if_empty_subtitle = true;
+      return -1;
+    }
     int64_t t=av_rescale_q(pts, time_base, AV_TIME_BASE_Q);
     int best=-1;
+    pthread_mutex_lock(&sub_frame->lock);
     for(int i=0;i<sub_frame->q_count;i++){
       if(sub_frame->q_pts[i]<=t && (sub_frame->q_end[i]==0 || t<sub_frame->q_end[i]))
         best=i;
@@ -641,11 +648,22 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
         fprintf(stderr,"PGSDBG pick t=%"PRId64" q=%d best=%d bestpts=%"PRId64"\n",t,sub_frame->q_count,best,best>=0?sub_frame->q_pts[best]:-1);
     }
     if(best>=0 && sub_frame->q_frame[best]){
-      (*frame)=sub_frame->q_frame[best];
-      *if_empty_subtitle=false;
-      return 0;
+      if (!sub_frame->display_frame)
+        sub_frame->display_frame = av_frame_alloc();
+      if (sub_frame->display_frame) {
+        av_frame_unref(sub_frame->display_frame);
+        if (av_frame_ref(sub_frame->display_frame, sub_frame->q_frame[best]) == 0) {
+          *frame = sub_frame->display_frame;
+          *if_empty_subtitle = false;
+          pthread_mutex_unlock(&sub_frame->lock);
+          return 0;
+        }
+      }
     }
+    if (sub_frame->display_frame)
+      av_frame_unref(sub_frame->display_frame);
     *if_empty_subtitle=true;
+    pthread_mutex_unlock(&sub_frame->lock);
     return 0;
   }
 

@@ -4,6 +4,7 @@
 #include <libavformat/avformat.h>
 #include <libavutil/eval.h>
 #include <libavutil/pixdesc.h>
+#include <pthread.h>
 
 #include <libavfilter/avfilter.h>
 
@@ -98,6 +99,11 @@ typedef struct SubtitleFrame{
     int64_t q_pts[SUB_CUE_MAX];
     int64_t q_end[SUB_CUE_MAX];
     int q_count;
+    /* 解码线程（入队/清屏）与视频线程（按时间挑帧）并发访问队列，必须加锁；
+     * display_frame 是视频线程持有的一份独立引用，避免队列淘汰旧条目时 UAF。 */
+    pthread_mutex_t lock;
+    int lock_initialized;
+    AVFrame *display_frame;
 } SubtitleFrame;
 
 typedef struct image_s {
