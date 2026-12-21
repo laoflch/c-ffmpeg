@@ -45,6 +45,8 @@ typedef struct AssContext {
     //AVFrame *empty_layout_frame;  
     //AVFrame *empty_layout_frame_little;  
     FFDrawContext draw;
+    int sub_canvas_w;   /* 字幕画布宽度（= 编码输出宽度）：把 libass 的 dst_x 还原成绝对坐标 */
+    int sub_canvas_h;   /* 字幕画布高度（= 编码输出高度）：画布下沿贴画面底，overlay y=H-h 即 min_y */
 } AssContext;
 
 
@@ -173,6 +175,11 @@ typedef struct FilterGraph {
     int          nb_inputs;
     OutputFilter **outputs;
     int         nb_outputs;
+
+    /* 当前已设置到字幕 buffer 源的尺寸：只有字幕位图尺寸变化时才重配，
+     * 避免每帧 av_buffersrc_parameters_set 触发滤镜重配（CUDA 上尤其贵）。 */
+    int sub_buf_w;
+    int sub_buf_h;
 } FilterGraph;
 
 typedef struct InputStream {

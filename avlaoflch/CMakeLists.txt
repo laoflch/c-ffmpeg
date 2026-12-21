@@ -1,4 +1,49 @@
 
+# 系统没装 libass-dev / libssl-dev（无 /usr/include/ass 与 libssl.so 链接名），
+# 这里在构建目录里现造两层“开发文件”，保证纯 cmake 构建可复现，不污染源码树。
+# 1) <ass/ass.h>：libass 源码树里的头文件按 ass/ 层级暴露
+set(LIBASS_SRC /workspace/ffmpeg/libass)
+if(EXISTS ${LIBASS_SRC}/libass/ass.h)
+    file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/shim/include)
+    if(NOT EXISTS ${CMAKE_BINARY_DIR}/shim/include/ass)
+        file(CREATE_LINK ${LIBASS_SRC}/libass ${CMAKE_BINARY_DIR}/shim/include/ass SYMBOLIC)
+    endif()
+    include_directories(${CMAKE_BINARY_DIR}/shim/include)
+endif()
+
+# 2) -lssl / -lcrypto：把运行库 .so.3 以标准链接名软链到构建目录
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/shim/lib)
+foreach(lib ssl crypto)
+    if(EXISTS /usr/lib/x86_64-linux-gnu/lib${lib}.so.3 AND NOT EXISTS ${CMAKE_BINARY_DIR}/shim/lib/lib${lib}.so)
+        file(CREATE_LINK /usr/lib/x86_64-linux-gnu/lib${lib}.so.3 ${CMAKE_BINARY_DIR}/shim/lib/lib${lib}.so SYMBOLIC)
+    endif()
+endforeach()
+link_directories(${CMAKE_BINARY_DIR}/shim/lib)
+
+# 3) openssl 头文件：系统没装 libssl-dev，用 Node 自带的 openssl 头（历史上一直这么编）
+if(EXISTS /usr/include/node/openssl/err.h)
+    include_directories(/usr/include/node)
+elseif(EXISTS /workspace/nodejs/node-v22.14.0-linux-x64/include/node/openssl/err.h)
+    include_directories(/workspace/nodejs/node-v22.14.0-linux-x64/include/node)
+endif()
+
+# libavcodec 依赖的 vpx / fdk-aac 等没有开发链接名，链接期允许共享库保留未定义符号
+# （与历史构建一致：运行期由镜像内的依赖库解析）
+if(UNIX AND NOT APPLE)
+    add_link_options(-Wl,--allow-shlib-undefined)
+endif()
+
+# GCC 14 把 return-mismatch / implicit-function-declaration 等默认当错误，
+# 这个老代码库不做整改，只降级为警告。
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 14)
+    add_compile_options(
+        -Wno-error=incompatible-pointer-types
+        -Wno-error=return-type
+        -Wno-error=return-mismatch
+        -Wno-error=int-conversion
+        -Wno-error=implicit-function-declaration)
+endif()
+
 set(FFMPEG_LIB_PREFIX /workspace/ffmpeg/lib)
 list(APPEND FFMPEG_LIB ${FFMPEG_LIB_PREFIX}/libavcodec.so.59)
 list(APPEND FFMPEG_LIB ${FFMPEG_LIB_PREFIX}/libavutil.so.57)

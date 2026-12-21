@@ -626,30 +626,28 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
 
 
   int handle_pgs_sub(AVFrame **frame,SubtitleFrame *sub_frame,int64_t pts,AVRational time_base,bool *if_empty_subtitle){
-    printf("sub_frame pts:%"PRId64" %"PRId64"\n",sub_frame->pts,(*frame)->pts);
-    if(sub_frame->pts>0||1){
-      int64_t time_ns=av_rescale_q((*frame)->pts, time_base, AV_TIME_BASE_Q);
-
-
-      //   return 0;
-
-      //double time_ms = frame->pts * av_q2d(time_base) * 1000;
-      printf("time_ns:%"PRId64" sub_frame pts:%"PRId64" \n",time_ns,sub_frame->pts);
-      printf("iiiiiiiiiiiii %d %d \n",sub_frame->is_display);
-      //if (frame->pts >= sub_frame->pts && frame->pts <= (sub_frame->pts + sub_frame->duration)) {
-      if(sub_frame->is_display&&time_ns>=sub_frame->pts&&sub_frame->sub_frame){ 
-        //printf("time_ns:%"PRId64" sub_frame pts:%"PRId64" \n",time_ns,sub_frame->pts);
-        //
-
-        (*frame)=sub_frame->sub_frame;
-        //printf("iiiiiiiiiiiii2 %d %"PRId64" \n",sub_frame->is_display,sub_frame->pts);
-        *if_empty_subtitle=false;
-        return 0;
-
-      }}
+    /* 按当前画面时间从字幕小队列里挑该显示的一条：
+     * 解码（demux 预读）比编码快，队列里可能已经有后面几条，
+     * 用 q_pts<=t 过滤掉“还没到时间”的，用 q_end 标记清屏时间。 */
+    int64_t t=av_rescale_q(pts, time_base, AV_TIME_BASE_Q);
+    int best=-1;
+    for(int i=0;i<sub_frame->q_count;i++){
+      if(sub_frame->q_pts[i]<=t && (sub_frame->q_end[i]==0 || t<sub_frame->q_end[i]))
+        best=i;
+    }
+    if(getenv("PGSDBG")){
+      static int dbg=0;
+      if((++dbg%60)==1)
+        fprintf(stderr,"PGSDBG pick t=%"PRId64" q=%d best=%d bestpts=%"PRId64"\n",t,sub_frame->q_count,best,best>=0?sub_frame->q_pts[best]:-1);
+    }
+    if(best>=0 && sub_frame->q_frame[best]){
+      (*frame)=sub_frame->q_frame[best];
+      *if_empty_subtitle=false;
+      return 0;
+    }
     *if_empty_subtitle=true;
     return 0;
-    }
+  }
 
     int handle_subtitle2image(AVFrame **frame,int64_t pts,AssContext *ass,AVRational time_base,bool *if_empty_subtitle){
       //AVFilterContext *ctx = inlink->dst;
@@ -691,9 +689,8 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
               av_frame_unref(*frame);
               av_frame_free(frame);
             }
-            int ret=blend_ass_image(ass, frame, image);
-
-            convert_rgba_to_yuva420p(frame);
+            int ret=blend_ass_image(ass, frame, image);  /* 内部保证返回 YUVA420P */
+            (void)ret;
             // return ret;
           }
           *if_empty_subtitle=false;
@@ -726,7 +723,107 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
     }
 
 
-    int blend_ass_image(AssContext *ass,AVFrame **frame, ASS_Image *img)
+    /* ------------ ASS 多层合成：ff_blend_mask + 水平对称裁剪 ------------
+     *
+     * libass 返回的 ASS_Image 链已经是排好版、定好坐标的“层”：
+     * 每层带 bitmap/stride/w/h/color 和 dst_x/dst_y。这里要做的就是
+     * 按真实坐标把每层叠到一张主机 RGBA 画布上，再转 YUVA420P 交给
+     * hwupload_cuda + overlay_cuda 上屏。
+     *
+     * 画布不做 bbox 紧裁（那样会丢 dst_x、导致每层被迫居中），改成
+     * “关于画面中心对称”的裁剪：横跨 [a, W-a]，宽 W-2a。滤镜图里的
+     * overlay x=(W-w)/2 恰好等于 a，dst_x 原样保留；居中的对白画布
+     * 仍然≈文字宽度，只有屏幕字/靠边排版才会变宽。
+     */
+
+    /* ff_blend_mask 的混合结果是预乘色（C*a, A=a），而 overlay_cuda 内核
+     * 是 out = a*src + (1-a)*dst（按直通 alpha 解释），这里先反预乘，
+     * 否则抗锯齿边缘和阴影会被二次压暗。 */
+    static void laof_unpremultiply_rgba(AVFrame *f)
+    {
+      if (!f || !f->data[0])
+        return;
+      for (int y = 0; y < f->height; y++) {
+        uint8_t *p = f->data[0] + (ptrdiff_t)y * f->linesize[0];
+        for (int x = 0; x < f->width; x++, p += 4) {
+          unsigned a = p[3];
+          if (a == 0) {
+            p[0] = p[1] = p[2] = 0;
+            continue;
+          }
+          if (a == 255)
+            continue;
+          p[0] = FFMIN(255u, (p[0] * 255u + a / 2) / a);
+          p[1] = FFMIN(255u, (p[1] * 255u + a / 2) / a);
+          p[2] = FFMIN(255u, (p[2] * 255u + a / 2) / a);
+        }
+      }
+    }
+
+    int blend_ass_image_ff(AssContext *ass, AVFrame **frame, ASS_Image *img)
+    {
+      if (!ass->draw.desc || ass->sub_canvas_w <= 0 || !img)
+        return AVERROR(EINVAL);
+
+      int W = ass->sub_canvas_w;
+      int min_x = 1 << 30, min_y = 1 << 30, max_x = -1, max_y = -1;
+      for (ASS_Image *it = img; it; it = it->next) {
+        min_x = FFMIN(min_x, it->dst_x);
+        min_y = FFMIN(min_y, it->dst_y);
+        max_x = FFMAX(max_x, it->dst_x + it->w);
+        max_y = FFMAX(max_y, it->dst_y + it->h);
+      }
+      if (max_x <= 0 || max_y <= 0)
+        return AVERROR_INVALIDDATA;
+
+      int a = FFMIN(min_x, W - max_x);   /* 对称留白，保证 overlay 居中后 x 仍是绝对坐标 */
+      if (a < 0)
+        a = 0;
+      int cw = W - 2 * a;
+      if (cw <= 0) { a = 0; cw = W; }
+      cw &= ~1;                          /* YUVA420P 要求偶数 */
+
+      int ch_h = ass->sub_canvas_h > 0 ? ass->sub_canvas_h : max_y;   /* 编码输出高度 */
+      int min_y_e = min_y & ~1;                                       /* YUVA420P 需要偶数起点 */
+      int ch = ch_h - min_y_e;                                        /* 画布下沿贴画面底 */
+      if (ch < max_y - min_y_e) ch = max_y - min_y_e;                 /* 字幕超出画面底时兜底 */
+      if (ch <= 0) ch = 2;
+      ch = (ch + 1) & ~1;
+
+      uint8_t *buf = av_mallocz((size_t)cw * ch * 4);
+      if (!buf)
+        return AVERROR(ENOMEM);
+
+      AVFrame *t = av_frame_alloc();
+      if (!t) { av_free(buf); return AVERROR(ENOMEM); }
+      t->format = AV_PIX_FMT_RGBA;
+      t->width  = cw;
+      t->height = ch;
+      av_image_fill_arrays(t->data, t->linesize, buf, t->format, t->width, t->height, 1);
+      t->buf[0] = av_buffer_create(buf, (size_t)cw * ch * 4, NULL, NULL, 0);
+      if (!t->buf[0]) { av_frame_free(&t); av_free(buf); return AVERROR(ENOMEM); }
+
+      /* 逐层按真实 dst_x/dst_y 贴，重叠区由 ff_blend_mask 做 alpha 合成，
+       * 不再是原来 blend_single_pos 那种“后画覆盖先画”的写法规。 */
+      for (ASS_Image *it = img; it; it = it->next) {
+        uint8_t rgba[4] = { AR(it->color), AG(it->color), AB(it->color), AA(it->color) };
+        FFDrawColor color;
+        ff_draw_color(&ass->draw, &color, rgba);
+        ff_blend_mask(&ass->draw, &color,
+                      t->data, t->linesize, t->width, t->height,
+                      it->bitmap, it->stride, it->w, it->h,
+                      3, 0, it->dst_x - a, it->dst_y - min_y_e);
+      }
+      laof_unpremultiply_rgba(t);
+      *frame = t;
+      convert_rgba_to_yuva420p(frame);
+      return 0;
+    }
+
+    /* 入口：默认走新合成；设置 SUBTITLE_BLEND_LEGACY=1 或 draw 初始化失败时退回旧实现 */
+    int blend_ass_image(AssContext *ass, AVFrame **frame, ASS_Image *img);
+
+    int blend_ass_image_legacy(AssContext *ass,AVFrame **frame, ASS_Image *img)
     {
       int cnt = 0;
 
@@ -806,6 +903,11 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
 
       int ret=av_image_fill_arrays(tmp_frame->data,tmp_frame->linesize,(*img_empty)->buffer,tmp_frame->format,tmp_frame->width,tmp_frame->height,1);
       printf("stride size:%d %d \n",tmp_frame->linesize[0],img->stride);
+      /* 让 AVFrame 接管这块 RGBA 缓冲：av_frame_free 时一并释放，
+       * 否则每条字幕切换都要泄漏一整帧（1920x1080 约 8MB）。 */
+      tmp_frame->buf[0] = av_buffer_create((*img_empty)->buffer,
+                                           (*img_empty)->stride * (*img_empty)->height,
+                                           NULL, NULL, 0);
       //free(img_empty->buffer);
       free(*img_empty);
       free(img_empty);
@@ -816,6 +918,26 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
       *frame=tmp_frame;
       //printf("%d images blended\n", cnt);
 
+      return 0;
+    }
+
+
+    int blend_ass_image(AssContext *ass, AVFrame **frame, ASS_Image *img)
+    {
+      if (getenv("SUBTITLE_BLEND_LEGACY")) {
+        static int warned = 0;
+        if (!warned) { warned = 1; av_log(NULL, AV_LOG_WARNING, "subtitle: SUBTITLE_BLEND_LEGACY=1，使用旧合成\n"); }
+        blend_ass_image_legacy(ass, frame, img);
+        convert_rgba_to_yuva420p(frame);
+        return 0;
+      }
+      int ret = blend_ass_image_ff(ass, frame, img);
+      if (ret < 0) {
+        static int warned = 0;
+        if (!warned) { warned = 1; av_log(NULL, AV_LOG_WARNING, "subtitle: ff_blend_mask 合成不可用(%d)，退回旧合成\n", ret); }
+        blend_ass_image_legacy(ass, frame, img);
+        convert_rgba_to_yuva420p(frame);
+      }
       return 0;
     }
 
@@ -1040,6 +1162,8 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
     //tmp_frame->format=logo_frame->format;
     tmp_frame->format=AV_PIX_FMT_RGBA;
     ret=av_image_fill_arrays(tmp_frame->data,tmp_frame->linesize,img->buffer,tmp_frame->format,tmp_frame->width,tmp_frame->height,1);
+    tmp_frame->buf[0] = av_buffer_create(img->buffer, img->stride * img->height,
+                                         NULL, NULL, 0);
     //free(img->buffer);
     // printf("yuva420p1 w:%d h:%d\n",(tmp_frame)->width,(tmp_frame)->height);
     *frame=tmp_frame; 
@@ -1357,38 +1481,81 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
 
 
 
+  /* 手工 RGBA -> YUVA420P（BT.601 limited range）
+   * 原先用 sws_scale 转 YUVA420P，上屏后出现字符被“切片/平铺”的错位，改为逐像素判断，
+   * 亮度按像素算、色度按 alpha 加权取 2x2 均值（避免透明区域把背景色度拉进来）。 */
   int convert_rgba_to_yuva420p(AVFrame **frame){
     int ret;
-    AVFrame *yuva_frame=av_frame_alloc();
+    AVFrame *src = *frame;
+    if (!src || !src->data[0] || src->width <= 0 || src->height <= 0)
+      return AVERROR(EINVAL);
 
-    yuva_frame->width=(*frame)->width;
-    yuva_frame->height=(*frame)->height;
-    yuva_frame->format=AV_PIX_FMT_YUVA420P;
-    printf("yuva420p w:%d h:%d\n",(*frame)->width,(*frame)->height);
-    ret=av_frame_get_buffer(yuva_frame, 0);
-    if (ret<0){
-      printf("Error: fill new logo frame failed:%d \n",ret);
+    AVFrame *yuva_frame = av_frame_alloc();
+    if (!yuva_frame)
+      return AVERROR(ENOMEM);
 
+    int w = src->width;
+    int h = src->height;
+    yuva_frame->width  = w;
+    yuva_frame->height = h;
+    yuva_frame->format = AV_PIX_FMT_YUVA420P;
+    ret = av_frame_get_buffer(yuva_frame, 32);
+    if (ret < 0) {
+      av_log(NULL, AV_LOG_ERROR, "subtitle: av_frame_get_buffer(yuva420p) 失败 %d\n", ret);
+      av_frame_free(&yuva_frame);
+      return ret;
     }
 
+    for (int y = 0; y < h; y++) {
+      const uint8_t *s  = src->data[0] + (ptrdiff_t)y * src->linesize[0];
+      uint8_t *yd = yuva_frame->data[0] + (ptrdiff_t)y * yuva_frame->linesize[0];
+      uint8_t *ad = yuva_frame->data[3] + (ptrdiff_t)y * yuva_frame->linesize[3];
+      for (int x = 0; x < w; x++) {
+        int r = s[x * 4 + 0], g = s[x * 4 + 1], b = s[x * 4 + 2], a = s[x * 4 + 3];
+        int yy = 16 + (((47 * r + 157 * g + 16 * b) + 128) >> 8);
+        yd[x] = (uint8_t)FFMIN(FFMAX(yy, 16), 235);
+        ad[x] = (uint8_t)a;
+      }
+    }
 
-    struct SwsContext *sws_ctx= sws_getContext((*frame)->width,(*frame)->height,AV_PIX_FMT_RGBA,(*frame)->width , (*frame)->height,AV_PIX_FMT_YUVA420P,SWS_BILINEAR,NULL,NULL,NULL);
-
-
-    sws_scale(sws_ctx,(const uint8_t * const)(*frame)->data,(*frame)->linesize,0,(*frame)->height,yuva_frame->data,yuva_frame->linesize);
-    sws_freeContext(sws_ctx);
+    for (int y = 0; y < h; y += 2) {
+      const uint8_t *s0 = src->data[0] + (ptrdiff_t)y * src->linesize[0];
+      const uint8_t *s1 = src->data[0] + (ptrdiff_t)FFMIN(y + 1, h - 1) * src->linesize[0];
+      uint8_t *u = yuva_frame->data[1] + (ptrdiff_t)(y >> 1) * yuva_frame->linesize[1];
+      uint8_t *v = yuva_frame->data[2] + (ptrdiff_t)(y >> 1) * yuva_frame->linesize[2];
+      int cw = (w + 1) >> 1;
+      for (int cx = 0; cx < cw; cx++) {
+        int x0 = cx * 2;
+        int x1 = FFMIN(x0 + 1, w - 1);
+        long sr = 0, sg = 0, sb = 0, sw = 0;
+        for (int k = 0; k < 4; k++) {
+          const uint8_t *p = (k < 2) ? s0 : s1;
+          int xx = (k % 2) ? x1 : x0;
+          int a = p[xx * 4 + 3];
+          if (!a) continue;
+          sr += (long)p[xx * 4 + 0] * a;
+          sg += (long)p[xx * 4 + 1] * a;
+          sb += (long)p[xx * 4 + 2] * a;
+          sw += a;
+        }
+        int uu = 128, vv = 128;
+        if (sw > 0) {
+          int r = (int)((sr + sw / 2) / sw);
+          int g = (int)((sg + sw / 2) / sw);
+          int b = (int)((sb + sw / 2) / sw);
+          uu = 128 + (((-26 * r - 86 * g + 111 * b) + 128) >> 8);
+          vv = 128 + (((111 * r - 104 * g - 7 * b) + 128) >> 8);
+          uu = FFMIN(FFMAX(uu, 16), 240);
+          vv = FFMIN(FFMAX(vv, 16), 240);
+        }
+        u[cx] = (uint8_t)uu;
+        v[cx] = (uint8_t)vv;
+      }
+    }
 
     av_frame_free(frame);
-
-
-    *frame=yuva_frame;
-
-
-
-
-
-
-
+    *frame = yuva_frame;
+    return 0;
   }
   /*  all_subtitle_logo_native_video_codec_func
    * 支持ass,srt和位图字幕 
@@ -1439,6 +1606,7 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
     ;
 
     AVFrame *frame=av_frame_alloc();
+    int sub_cur_w=0, sub_cur_h=0;   /* 已设置的字幕 buffer 尺寸，只有变化时才重配 */
 
     //av_thread_message_flush(*video_pkt_queue);
 
@@ -1579,14 +1747,14 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
                 "buffer=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[subtitle_buffer];[subtitle_buffer]hwupload_cuda[subtitle];"
 
                 "[main][logo]overlay_cuda=x=W-w:y=H-h-%d[main_logo];"
-                "[main_logo][subtitle]overlay_cuda=x=(W-w)/2:y=H-h-%d[result];"
+                "[main_logo][subtitle]overlay_cuda=x=(W-w)/2:y=H-h[result];"
 
                 //"[result]format=p010[result_2];" 
                 "[result]scale_cuda=format=yuv420p[result_2];"
                 "[result_2]buffersink",
                 dec_ctx->width, dec_ctx->height, frame->format, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,  (*enc_ctx)->width,(*enc_ctx)->height,
                 logo_frame->width,logo_frame->height,AV_PIX_FMT_RGBA,tb.num,tb.den,sar.num, sar.den,fr.num,fr.den,
-                (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,ENCODE_ALIGN_BITS,ENCODE_ALIGN_BITS
+                (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,ENCODE_ALIGN_BITS
                 //frame->width-logo_frame->width,frame->height-logo_frame->height
                 //,1920,808
                 );
@@ -1756,7 +1924,10 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
 
               //printf("set empty %d \n",*(filter_graph_des->subtitle_frame)) ;
               if(if_empty_subtitle){
-
+                /* 从“有字幕”回到“无字幕”时，先释放本条字幕独占的帧，
+                 * 再把指针换回共享空帧；直接覆盖指针会把这帧的 yuva 缓冲永久泄漏。 */
+                if(*(filter_graph_des->subtitle_frame)!=*(filter_graph_des->subtitle_empty_frame))
+                  av_frame_free(filter_graph_des->subtitle_frame);
                 *(filter_graph_des->subtitle_frame)=*(filter_graph_des->subtitle_empty_frame);
               }else{
 
@@ -1767,7 +1938,9 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
               handle_pgs_sub(filter_graph_des->subtitle_frame,filter_graph_des->sub_frame,s_frame_pts, dec_ctx->time_base,&if_empty_subtitle);
 
               if(if_empty_subtitle){
-                //printf("iiiiiiiiiiiii3 %d %d \n",sub_frame->is_display,sub_frame->pts);
+                /* 不能 av_frame_free：该帧可能还在字幕队列里等待显示，
+                 * 释放掉会把后面整条字幕的内容一起销毁（表现为只出一两帧）。
+                 * 生命周期由队列管理，这里只把指针切回共享空帧。 */
                 *(filter_graph_des->subtitle_frame)=*(filter_graph_des->subtitle_empty_frame);
                 //printf("iiiiiiiiiiiii3 %d %d \n",(*(filter_graph_des->subtitle_frame))->width,(*(filter_graph_des->subtitle_frame))->height);
               }else{
@@ -1776,16 +1949,20 @@ void add_input_stream_cuda( AVFormatContext *ic, int stream_index,int input_stre
 
 
             } 
-            (*(filter_graph_des->subtitle_frame))->pts=s_frame_pts;
-            subtitle_buffersrc_par=av_buffersrc_parameters_alloc();
-            //memset(subtitle_buffersrc_par,0,sizeof(*subtitle_buffersrc_par));
-            subtitle_buffersrc_par->width=(*(filter_graph_des->subtitle_frame))->width;
-            subtitle_buffersrc_par->height=(*(filter_graph_des->subtitle_frame))->height;
-            subtitle_buffersrc_par->format=AV_PIX_FMT_YUVA420P;
-
-            av_buffersrc_parameters_set(*subtitle_ctx,subtitle_buffersrc_par);
-
-            ret = av_buffersrc_add_frame_flags(*subtitle_ctx, (*(filter_graph_des->subtitle_frame)),AV_BUFFERSRC_FLAG_KEEP_REF);
+            {
+              AVFrame *sub_img=*(filter_graph_des->subtitle_frame);
+              sub_img->pts=s_frame_pts;
+              /* GPU 路径必须每帧按当前位图尺寸重配：hwupload_cuda 的 CUDA 帧池是跟着
+               * buffer 源尺寸建的，尺寸变了不重配就会把 513x61 的位图往 10x10 的池子里传，
+               * 上传失败/被丢弃，字幕整条不显示。这里与 bak 一致每帧重配，只是补上释放。 */
+              subtitle_buffersrc_par=av_buffersrc_parameters_alloc();
+              subtitle_buffersrc_par->width=sub_img->width;
+              subtitle_buffersrc_par->height=sub_img->height;
+              subtitle_buffersrc_par->format=AV_PIX_FMT_YUVA420P;
+              av_buffersrc_parameters_set(*subtitle_ctx,subtitle_buffersrc_par);
+              av_freep(&subtitle_buffersrc_par);
+              ret = av_buffersrc_add_frame_flags(*subtitle_ctx, sub_img,AV_BUFFERSRC_FLAG_KEEP_REF);
+            }
 
             if(ret < 0){
               av_log(NULL,"Error: av_buffersrc_add_frame failed\n",NULL);
@@ -2130,14 +2307,14 @@ av_log(NULL,AV_LOG_DEBUG, "encodec packet pts:%"PRId64" dts:%"PRId64" f_pts:%"PR
                 "buffer=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[subtitle_buffer];[subtitle_buffer]hwupload_cuda[subtitle];"
 
                 "[main][logo]overlay_cuda=x=W-w:y=H-h-%d[main_logo];"
-                "[main_logo][subtitle]overlay_cuda=x=(W-w)/2:y=H-h-%d[result];"
+                "[main_logo][subtitle]overlay_cuda=x=(W-w)/2:y=H-h[result];"
 
                 //"[result]format=p010[result_2];" 
                 "[result]scale_cuda=format=yuv420p[result_2];"
                 "[result_2]buffersink",
                 dec_ctx->width, dec_ctx->height, frame->format, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,  (*enc_ctx)->width,(*enc_ctx)->height,
                 logo_frame->width,logo_frame->height,AV_PIX_FMT_RGBA,tb.num,tb.den,sar.num, sar.den,fr.num,fr.den,
-                (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,ENCODE_ALIGN_BITS,ENCODE_ALIGN_BITS
+                (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,ENCODE_ALIGN_BITS
                 //frame->width-logo_frame->width,frame->height-logo_frame->height
                 //,1920,808
                 );
@@ -2452,7 +2629,9 @@ av_log(NULL,AV_LOG_DEBUG, "encodec packet pts:%"PRId64" dts:%"PRId64" f_pts:%"PR
               handle_pgs_sub(filter_graph_des->subtitle_frame,filter_graph_des->sub_frame,s_frame_pts, dec_ctx->time_base,&if_empty_subtitle);
 
               if(if_empty_subtitle){
-                //printf("iiiiiiiiiiiii3 %d %d \n",sub_frame->is_display,sub_frame->pts);
+                /* 不能 av_frame_free：该帧可能还在字幕队列里等待显示，
+                 * 释放掉会把后面整条字幕的内容一起销毁（表现为只出一两帧）。
+                 * 生命周期由队列管理，这里只把指针切回共享空帧。 */
                 *(filter_graph_des->subtitle_frame)=*(filter_graph_des->subtitle_empty_frame);
                 //printf("iiiiiiiiiiiii3 %d %d \n",(*(filter_graph_des->subtitle_frame))->width,(*(filter_graph_des->subtitle_frame))->height);
               }else{
@@ -2481,20 +2660,19 @@ av_log(NULL,AV_LOG_DEBUG, "encodec packet pts:%"PRId64" dts:%"PRId64" f_pts:%"PR
             //            subtitle_buffersrc_par->height=50;
             //              }else{
             //printf("subtitle2 x:%d y:%d\n",(*(filter_graph_des->subtitle_frame))->width,(*(filter_graph_des->subtitle_frame))->height);
-            subtitle_buffersrc_par=av_buffersrc_parameters_alloc();
-            //memset(subtitle_buffersrc_par,0,sizeof(*subtitle_buffersrc_par));
-            subtitle_buffersrc_par->width=(*(filter_graph_des->subtitle_frame))->width;
-            subtitle_buffersrc_par->height=(*(filter_graph_des->subtitle_frame))->height;
-            subtitle_buffersrc_par->format=AV_PIX_FMT_YUVA420P;
-
-            //              }
-            //
-
-            //printf("iiiiiiiiiiiii %d %d \n",(*(filter_graph_des->subtitle_frame)),(*(filter_graph_des->subtitle_empty_frame)));
-            //printf("b add %d %d \n",(*(filter_graph_des->subtitle_frame))->width,(*(filter_graph_des->subtitle_frame))->height);
-            av_buffersrc_parameters_set(*subtitle_ctx,subtitle_buffersrc_par);
-
-            ret = av_buffersrc_add_frame_flags(*subtitle_ctx, (*(filter_graph_des->subtitle_frame)),AV_BUFFERSRC_FLAG_KEEP_REF);
+            {
+              AVFrame *sub_img=*(filter_graph_des->subtitle_frame);
+              /* GPU 路径必须每帧按当前位图尺寸重配：hwupload_cuda 的 CUDA 帧池是跟着
+               * buffer 源尺寸建的，尺寸变了不重配就会把 513x61 的位图往 10x10 的池子里传，
+               * 上传失败/被丢弃，字幕整条不显示。这里与 bak 一致每帧重配，只是补上释放。 */
+              subtitle_buffersrc_par=av_buffersrc_parameters_alloc();
+              subtitle_buffersrc_par->width=sub_img->width;
+              subtitle_buffersrc_par->height=sub_img->height;
+              subtitle_buffersrc_par->format=AV_PIX_FMT_YUVA420P;
+              av_buffersrc_parameters_set(*subtitle_ctx,subtitle_buffersrc_par);
+              av_freep(&subtitle_buffersrc_par);
+              ret = av_buffersrc_add_frame_flags(*subtitle_ctx, sub_img,AV_BUFFERSRC_FLAG_KEEP_REF);
+            }
 
             if(ret < 0){
               av_log(NULL,"Error: av_buffersrc_add_frame failed\n",NULL);
@@ -3790,6 +3968,7 @@ int push2rtsp_sub_logo_cuda_2(const char *video_file_path, const int video_index
 
   /*音频滤镜定义语句*/
   char *afilters_descr=NULL;
+  char afilters_descr_buf[256] = {0};
   /*初始化logo帧*/
   AVFrame *new_logo_frame=av_frame_alloc();
   //AVFrame *new_logo_frame=(*logo_frame);
@@ -4188,10 +4367,8 @@ int push2rtsp_sub_logo_cuda_2(const char *video_file_path, const int video_index
           enc_ctx->profile=FF_PROFILE_AAC_LD;
           //enc_ctx->bit_rate_tolerance=100000;
           //设置音频滤镜描述 
-          AVBPrint arg;
-          av_bprint_init(&arg, 0, AV_BPRINT_SIZE_AUTOMATIC);
-          av_bprintf(&arg, "aformat=sample_fmts=%s",av_get_sample_fmt_name(enc_ctx->sample_fmt));
-          afilters_descr=arg.str;
+          snprintf(afilters_descr_buf, sizeof(afilters_descr_buf), "aformat=sample_fmts=%s",av_get_sample_fmt_name(enc_ctx->sample_fmt));
+          afilters_descr=afilters_descr_buf;
 
 
         }else{
@@ -4912,6 +5089,7 @@ end:
 
     /*音频滤镜定义语句*/
     char *afilters_descr=NULL;
+    char afilters_descr_buf[256] = {0};
     /*初始化logo帧*/
     AVFrame *new_logo_frame=av_frame_alloc();
     //AVFrame *new_logo_frame=(*logo_frame);
@@ -5383,10 +5561,8 @@ end:
             }
 
             //设置音频滤镜描述 
-            AVBPrint arg;
-            av_bprint_init(&arg, 0, AV_BPRINT_SIZE_AUTOMATIC);
-            av_bprintf(&arg, "aformat=sample_fmts=%s",av_get_sample_fmt_name(enc_ctx->sample_fmt));
-            afilters_descr=arg.str;
+            snprintf(afilters_descr_buf, sizeof(afilters_descr_buf), "aformat=sample_fmts=%s",av_get_sample_fmt_name(enc_ctx->sample_fmt));
+            afilters_descr=afilters_descr_buf;
 
 
           }else{
@@ -5732,6 +5908,8 @@ av_packet_rescale_ts(pkt,input_streams[pkt->stream_index]->st->time_base,input_s
 
               //处理滤镜 
 
+              int64_t send_dts = queue_video_pkt->dts;
+              void *send_ptr = (void *)queue_video_pkt;
               ret=av_thread_message_queue_send(*video_pkt_queue, &queue_video_pkt, 0);
               if(ret<0){
                 //av_packet_free(queue_pkt);
@@ -5745,7 +5923,7 @@ av_packet_rescale_ts(pkt,input_streams[pkt->stream_index]->st->time_base,input_s
                 continue;
 
               }else{
-                av_log(NULL,AV_LOG_INFO,"video pkt send to queue :%"PRId64" %d\n",queue_video_pkt->dts ,queue_video_pkt);
+                av_log(NULL,AV_LOG_INFO,"video pkt send to queue :%"PRId64" %p\n",send_dts,send_ptr);
                 //av_packet_unref(pkt);
                 continue;
 
@@ -5853,6 +6031,8 @@ av_packet_rescale_ts(pkt,input_streams[pkt->stream_index]->st->time_base,input_s
 
               //处理滤镜 
 
+              int64_t send_dts = queue_audio_pkt->dts;
+              void *send_ptr = (void *)queue_audio_pkt;
               ret=av_thread_message_queue_send(*audio_pkt_queue, &queue_audio_pkt, 0);
               if(ret<0){
                 //av_packet_free(queue_pkt);
@@ -5866,7 +6046,7 @@ av_packet_rescale_ts(pkt,input_streams[pkt->stream_index]->st->time_base,input_s
                 continue;
 
               }else{
-                av_log(NULL,AV_LOG_INFO,"audio pkt send to queue :%"PRId64" %d\n",queue_audio_pkt->dts ,queue_audio_pkt);
+                av_log(NULL,AV_LOG_INFO,"audio pkt send to queue :%"PRId64" %p\n",send_dts,send_ptr);
                 //av_packet_unref(pkt);
                 continue;
 
@@ -6168,6 +6348,7 @@ end:
 
         /*音频滤镜定义语句*/
         char *afilters_descr=NULL;
+        char afilters_descr_buf[256] = {0};
         /*初始化logo帧*/
         AVFrame *new_logo_frame=av_frame_alloc();
         //AVFrame *new_logo_frame=(*logo_frame);
@@ -6636,10 +6817,8 @@ end:
 
                 //enc_ctx->bit_rate_tolerance=100000;//该参数能够优化音频编码速度和延迟
                 //设置音频滤镜描述 
-                AVBPrint arg;
-                av_bprint_init(&arg, 0, AV_BPRINT_SIZE_AUTOMATIC);
-                av_bprintf(&arg, "aformat=sample_fmts=%s",av_get_sample_fmt_name(enc_ctx->sample_fmt));
-                afilters_descr=arg.str;
+                snprintf(afilters_descr_buf, sizeof(afilters_descr_buf), "aformat=sample_fmts=%s",av_get_sample_fmt_name(enc_ctx->sample_fmt));
+                afilters_descr=afilters_descr_buf;
 
 
               }else{

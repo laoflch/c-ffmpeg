@@ -7,9 +7,10 @@
 #
 # 约定：
 #   - FFmpeg/libass/x264/x265 等运行时 so 由 docker/build.sh 从宿主机收集后拷进镜像 /opt/c-ffmpeg/lib；
-#   - CUDA/NPP 相关 so 不打进镜像，运行时挂载宿主机 CUDA 目录（默认 /usr/local/cuda-11.8 → /opt/cuda）；
-#   - GPU 驱动库（libcuda/libnvidia-encode 等）由 nvidia-container-runtime 注入（docker run --gpus all）。
-#   - 输入媒体不打包，运行时只读挂载到容器内相同绝对路径。
+#   - CUDA/NPP 相关 so 不打进镜像（NPP 11 由 docker/libcache 随 ldd 闭包带入），宿主机 CUDA 目录存在时挂载（默认 /usr/local/cuda → /opt/cuda）；
+#   - GPU 驱动库（libcuda/libnvidia-encode 等）由 NVIDIA Container Toolkit 经 CDI 注入
+#     （docker run --device nvidia.com/gpu=all，规格见 /etc/cdi/nvidia.yaml）。
+#   - 服务无状态：不挂载媒体目录、不做库扫描，输入一律走 http(s) 流式地址。
 #
 # 基础镜像需与宿主机 glibc 版本兼容：宿主机为 Debian forky/sid（glibc 2.42），
 # 因此这里使用 debian:testing，免去 apt 安装、构建过程无需联网。
@@ -23,6 +24,7 @@ WORKDIR /opt/c-ffmpeg
 # 构建上下文由 docker/build.sh 生成：bin/ 为可执行文件，lib/ 为依赖 so
 COPY bin/ /opt/c-ffmpeg/bin/
 COPY lib/ /opt/c-ffmpeg/lib/
+COPY share/ /opt/c-ffmpeg/share/
 COPY entrypoint.sh /opt/c-ffmpeg/entrypoint.sh
 
 RUN chmod 0755 /opt/c-ffmpeg/bin/PushStreamServer /opt/c-ffmpeg/entrypoint.sh

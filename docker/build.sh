@@ -42,15 +42,25 @@ if [ ! -x "${BIN_SRC}/${EXE}" ]; then
     exit 1
 fi
 
-STAGE="$(mktemp -d /tmp/c-ffmpeg-image.XXXXXX)"
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/c-ffmpeg-image.XXXXXX")"
 trap 'rm -rf "${STAGE}"' EXIT
 
-mkdir -p "${STAGE}/bin" "${STAGE}/lib"
+mkdir -p "${STAGE}/bin" "${STAGE}/lib" "${STAGE}/share"
 install -m 0755 "${BIN_SRC}/${EXE}" "${STAGE}/bin/${EXE}"
 install -m 0644 "${BIN_SRC}/libavlaoflch.so" "${STAGE}/bin/libavlaoflch.so"
 
+# 服务默认 Logo：打进镜像，避免运行期依赖宿主机绝对路径
+if [ "${TARGET}" = "server" ]; then
+    LOGO_SRC="/workspace/ffmpeg/FFmpeg/doc/examples/laoflch-mc-log.png"
+    if [ -f "${LOGO_SRC}" ]; then
+        install -m 0644 "${LOGO_SRC}" "${STAGE}/share/laoflch-mc-log.png"
+    else
+        echo ">> 未找到默认 Logo ${LOGO_SRC}，镜像将不带默认 Logo" >&2
+    fi
+fi
+
 # 依赖闭包：需要与运行期一致的库搜索路径才能让 ldd 解析到自定义 FFmpeg
-LD_LIBRARY_PATH="${BIN_SRC}:/workspace/ffmpeg/lib:/usr/local/lib:/usr/local/cuda-11.8/lib64:${HERE}/libcache:${LD_LIBRARY_PATH:-}" \
+LD_LIBRARY_PATH="${BIN_SRC}:/workspace/ffmpeg/lib:/usr/local/lib:/usr/local/cuda/lib64:${HERE}/libcache:${LD_LIBRARY_PATH:-}" \
     ldd "${BIN_SRC}/${EXE}" \
     | awk '/=> \//{print $3} /^[[:space:]]*\/.*\.so/{print $1}' \
     | sort -u > "${STAGE}/deps.txt"

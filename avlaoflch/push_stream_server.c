@@ -52,7 +52,17 @@
 #include "s3_fetch.h"
 #include "version.h"
 
-#define DEFAULT_LOGO_PATH "/workspace/ffmpeg/FFmpeg/doc/examples/laoflch-mc-log.png"
+#define DEFAULT_LOGO_PATH "/opt/c-ffmpeg/share/laoflch-mc-log.png"
+#define DEFAULT_LOGO_PATH_HOST "/workspace/ffmpeg/FFmpeg/doc/examples/laoflch-mc-log.png"
+
+/* 默认 Logo：优先用镜像内自带的 /opt/c-ffmpeg/share，宿主开发环境回退到源码树里的原图 */
+static const char *default_logo_path(void)
+{
+    if (access(DEFAULT_LOGO_PATH, R_OK) == 0)
+        return DEFAULT_LOGO_PATH;
+    return DEFAULT_LOGO_PATH_HOST;
+}
+
 #define DEFAULT_PORT 8099
 #define MAX_TASKS 64
 
@@ -76,6 +86,10 @@ typedef struct push_task {
     int audio_index;
     int subtitle_index;
     bool cuda;
+    char codec[8];
+    int width;              /* 输出宽（0 = 跟随源） */
+    int height;             /* 输出高 */
+    char res[12];           /* 输出像素标签：source / 1080p / 2160p */          /* 最终输出编码：h264 / hevc（auto 已解析后的结果） */
     bool fade;
     uint64_t duration_frames;
     uint64_t interval_frames;
@@ -652,6 +666,15 @@ static void *push_task_thread(void *arg)
     return NULL;
 }
 
+/* 实际编码器名：CUDA 走 NVENC，CPU 走 x264/x265；与 push_stream_thread.c 的选择保持一致 */
+static const char *task_encoder_name(bool cuda, const char *codec)
+{
+    bool hevc = codec && strcmp(codec, "hevc") == 0;
+    if (cuda)
+        return hevc ? "hevc_nvenc" : "h264_nvenc";
+    return hevc ? "libx265" : "libx264";
+}
+
 /* 在持锁状态下渲染单个任务 */
 static void render_task(str_buf *sb, const push_task *t, bool detail)
 {
@@ -676,6 +699,11 @@ static void render_task(str_buf *sb, const push_task *t, bool detail)
     sb_printf(sb, ",\"live\":%s", total > 0 ? "false" : "true");
     sb_printf(sb, ",\"elapsed_ms\":%" PRId64, elapsed_ms);
     sb_printf(sb, ",\"cuda\":%s", t->cuda ? "true" : "false");
+    sb_printf(sb, ",\"codec\":\"%s\"", t->codec[0] ? t->codec : (t->cuda ? "hevc" : "h264"));
+    sb_printf(sb, ",\"encoder\":\"%s\"", task_encoder_name(t->cuda, t->codec));
+    sb_printf(sb, ",\"resolution\":\"%s\"", t->res[0] ? t->res : "source");
+    if (t->width > 0)
+        sb_printf(sb, ",\"width\":%d,\"height\":%d", t->width, t->height);
     sb_printf(sb, ",\"rtsp\":");
     sb_json_str(sb, t->rtsp);
     sb_printf(sb, ",\"started_at\":%lld", (long long)t->started_at);
@@ -1681,6 +1709,7 @@ static void handle_create(struct mg_connection *c, struct mg_http_message *hm)
     char *rtsp = mg_json_get_str(hm->body, "$.rtsp");
     char *subtitle = mg_json_get_str(hm->body, "$.subtitle");
     char *logo = mg_json_get_str(hm->body, "$.logo");
+    char *codec_param = mg_json_get_str(hm->body, "$.codec");
     push_task *t = NULL;
     str_buf sb;
     int rc;
@@ -1698,7 +1727,7 @@ static void handle_create(struct mg_connection *c, struct mg_http_message *hm)
     }
     if (!logo || *logo == '\0') {
         free(logo);
-        logo = strdup(DEFAULT_LOGO_PATH);
+        logo = strdup(default_logo_path());
     }
 
     t = calloc(1, sizeof(*t));
@@ -1709,7 +1738,7 @@ static void handle_create(struct mg_connection *c, struct mg_http_message *hm)
     t->input = strdup(input);
     t->subtitle = strdup(subtitle ? subtitle : "");
     t->rtsp = strdup(rtsp);
-    t->logo = strdup(logo ? logo : DEFAULT_LOGO_PATH);
+    t->logo = strdup(logo ? logo : default_logo_path());
     t->video_index = (int)mg_json_get_long(hm->body, "$.video_index", 0);
     t->audio_index = (int)mg_json_get_long(hm->body, "$.audio_index", 0);
     t->subtitle_index = (int)mg_json_get_long(hm->body, "$.subtitle_index", -1);
@@ -1720,6 +1749,32 @@ static void handle_create(struct mg_connection *c, struct mg_http_message *hm)
     t->interval_frames = (uint64_t)mg_json_get_long(hm->body, "$.interval_frames", 480 * 6);
     t->present_frames = (uint64_t)mg_json_get_long(hm->body, "$.present_frames", 480 * 3);
 
+    /* 输出像素：1080p / 2160p 时把编码尺寸固定为标准分辨率，
+     * 滤镜链里做等比缩放 + 黑边补齐，不拉伸变形；不传则跟随源分辨率。 */
+    {
+        int w = 0, h = 0;
+        const char *res = NULL;
+        char *res_param = mg_json_get_str(hm->body, "$.resolution");
+        if (res_param)
+            res = res_param;
+        if (res && *res) {
+            if (!strcasecmp(res, "1080") || !strcasecmp(res, "1080p") || !strcasecmp(res, "fhd")) {
+                w = 1920; h = 1080;
+            } else if (!strcasecmp(res, "2160") || !strcasecmp(res, "2160p") || !strcasecmp(res, "4k") ||
+                       !strcasecmp(res, "uhd")) {
+                w = 3840; h = 2160;
+            } else if (!strcasecmp(res, "source") || !strcasecmp(res, "auto") || !strcasecmp(res, "0")) {
+                w = 0; h = 0;
+            }
+            /* 其它非法值按跟随源处理，不报错，避免打断既有调用方 */
+        }
+        t->width = w;
+        t->height = h;
+        snprintf(t->res, sizeof(t->res), "%s",
+                 w == 1920 ? "1080p" : (w == 3840 ? "2160p" : "source"));
+        free(res_param);
+    }
+
     t->info = task_handle_process_info_alloc();
     if (!t->info || !t->input || !t->subtitle || !t->rtsp || !t->logo) {
         free_task(t);
@@ -1727,7 +1782,26 @@ static void handle_create(struct mg_connection *c, struct mg_http_message *hm)
         t = NULL;
         goto out;
     }
-    t->info->video_codec_id = t->cuda ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
+    /* 输出编码：codec 显式指定 h264/hevc 时听调用方，缺省/auto 按硬件自动
+     * （CUDA 默认 HEVC，CPU 默认 H.264）；rtmp(FLV) 容器不支持 HEVC，强制回落 H.264。 */
+    {
+        enum AVCodecID vcodec_id = t->cuda ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
+        if (codec_param && *codec_param) {
+            if (!strcasecmp(codec_param, "h264") || !strcasecmp(codec_param, "avc"))
+                vcodec_id = AV_CODEC_ID_H264;
+            else if (!strcasecmp(codec_param, "hevc") || !strcasecmp(codec_param, "h265") ||
+                     !strcasecmp(codec_param, "h.265"))
+                vcodec_id = AV_CODEC_ID_HEVC;
+            /* 其它值（含 auto）保持按硬件自动的结果 */
+        }
+        if (!strncmp(t->rtsp, "rtmp", 4))
+            vcodec_id = AV_CODEC_ID_H264;
+        t->info->video_codec_id = vcodec_id;
+        snprintf(t->codec, sizeof(t->codec), "%s",
+                 vcodec_id == AV_CODEC_ID_HEVC ? "hevc" : "h264");
+    }
+    t->info->width = t->width;
+    t->info->height = t->height;
     t->info->control->subtitle_time_offset = 0;
     t->info->control->subtitle_charenc = (char *)"UTF-8";
     t->info->encodec_para->v_gop_size = 120;
@@ -1763,7 +1837,9 @@ static void handle_create(struct mg_connection *c, struct mg_http_message *hm)
     pthread_mutex_unlock(&g_lock);
 
     sb_init(&sb, 128);
-    sb_printf(&sb, "{\"id\":%d,\"state\":\"running\"}", t->id);
+    sb_printf(&sb, "{\"id\":%d,\"state\":\"running\",\"cuda\":%s,\"codec\":\"%s\",\"encoder\":\"%s\",\"resolution\":\"%s\"}",
+              t->id, t->cuda ? "true" : "false", t->codec,
+              task_encoder_name(t->cuda, t->codec), t->res);
     reply_json(c, 201, &sb);
     t = NULL;
 
@@ -1772,6 +1848,7 @@ out:
     free(rtsp);
     free(subtitle);
     free(logo);
+    free(codec_param);
 }
 
 static void handle_list(struct mg_connection *c)

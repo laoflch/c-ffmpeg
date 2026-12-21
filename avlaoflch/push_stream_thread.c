@@ -36,6 +36,46 @@
 #include "ass/ass.h"
 #include <ass/ass_types.h>
 
+/* 动态文本字幕（ASS / SubRip 等）的 libass 上下文。
+ * 必须在主循环开始前初始化：部分片源（例如 SubRip 轨）的第一条字幕包
+ * 可能早于第一帧视频到达，若等到视频滤镜初始化时才创建 AssContext，
+ * simple_subtitle_codec_func 会拿到 NULL 指针并崩溃。 */
+static void init_dynamic_subtitle_ass(FilterGraph *filter_graph_des, int width, int height)
+{
+    if (!filter_graph_des || filter_graph_des->ass != NULL)
+        return;
+    if (filter_graph_des->subtitle_stream_index < 0 || filter_graph_des->sub_frame)
+        return;
+    if (!filter_graph_des->subtitle_path || strcmp(filter_graph_des->subtitle_path, "") != 0)
+        return;
+    if (!filter_graph_des->subtitle_dec_ctx || width <= 0 || height <= 0)
+        return;
+
+    AssContext *ass = (AssContext *)av_mallocz(sizeof(*ass));
+    if (!ass)
+        return;
+
+    ass->filename = filter_graph_des->subtitle_path;
+    ass->stream_index = -1;
+    ass->charenc = filter_graph_des->subtitle_charenc;
+    ass->force_style = NULL;
+    ass->fontsdir = NULL;
+    ass->original_w = 0;
+    ass->alpha = 0;
+    ass->renderer = NULL;
+
+    if (init(ass) < 0) {
+        av_free(ass);
+        return;
+    }
+
+    filter_graph_des->ass = ass;
+    config_input(ass, AV_PIX_FMT_RGBA, width, height);
+    init_subtitles_dynamic(ass, filter_graph_des->subtitle_dec_ctx);
+    av_log(NULL, AV_LOG_INFO, "dynamic subtitle ass ready: stream=%d size=%dx%d\n",
+           filter_graph_des->subtitle_stream_index, width, height);
+}
+
 
 OutputStream *add_output_stream_cup(AVFormatContext *oc,  int output_stream_index,bool hw,int codec_type,enum AVCodecID codec_id,OutputStream **output_streams )
 {
@@ -88,14 +128,20 @@ OutputStream *add_output_stream_cup(AVFormatContext *oc,  int output_stream_inde
       switch(codec_id){
         case AV_CODEC_ID_HEVC:
 
-          //ost->enc = avcodec_find_encoder_by_name("libx265");
-
-
           ost->enc = avcodec_find_encoder_by_name("hevc_nvenc");
+          /* 驱动/GPU 不支持 NVENC 时回退到软编，避免任务直接失败 */
+          if (!ost->enc)
+            ost->enc = avcodec_find_encoder_by_name("libx265");
+          if (!ost->enc)
+            ost->enc = avcodec_find_encoder(AV_CODEC_ID_HEVC);
           break;
         case AV_CODEC_ID_H264:
 
           ost->enc = avcodec_find_encoder_by_name("h264_nvenc");
+          if (!ost->enc)
+            ost->enc = avcodec_find_encoder_by_name("libx264");
+          if (!ost->enc)
+            ost->enc = avcodec_find_encoder(AV_CODEC_ID_H264);
           break;
 
         default:
@@ -108,6 +154,14 @@ OutputStream *add_output_stream_cup(AVFormatContext *oc,  int output_stream_inde
         case AV_CODEC_ID_H264:
           //
           ost->enc = avcodec_find_encoder_by_name("libx264");
+          if (!ost->enc)
+            ost->enc = avcodec_find_encoder(AV_CODEC_ID_H264);
+          break;
+        case AV_CODEC_ID_HEVC:
+          /* CPU 分支显式用 libx265：avcodec_find_encoder(HEVC) 取到哪个实现不保证 */
+          ost->enc = avcodec_find_encoder_by_name("libx265");
+          if (!ost->enc)
+            ost->enc = avcodec_find_encoder(AV_CODEC_ID_HEVC);
           break;
 
         default:
@@ -215,7 +269,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
   AVOutputFormat *ofmt = NULL;
 
   SubtitleFrame *sub_frame=NULL;
-
+  
 
 
 
@@ -275,6 +329,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
 
   /*音频滤镜定义语句*/
   char *afilters_descr=NULL;
+  char afilters_descr_buf[256] = {0};
   /*初始化logo帧*/
   AVFrame *new_logo_frame=av_frame_alloc();
   //AVFrame *new_logo_frame=(*logo_frame);
@@ -335,7 +390,9 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
 
   AVThreadMessageQueue **video_pkt_queue=av_mallocz(sizeof( AVThreadMessageQueue **));
   AVThreadMessageQueue **audio_pkt_queue=av_mallocz(sizeof( AVThreadMessageQueue **));
-  pthread_t vid,aid;
+  /* 必须初始化：纯视频/纯音频输入时，对应的解码线程根本不会被创建，
+   * 未初始化的 pthread_t 直接丢给 pthread_join 会 SIGSEGV。 */
+  pthread_t vid = 0, aid = 0;
 
   bool has_start_video_handle=false;
   bool has_start_audio_handle=false;
@@ -682,16 +739,6 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
           
 
           enc_ctx->sample_aspect_ratio = input_streams[nb_input_streams-1]->dec_ctx->sample_aspect_ratio;
-          /* 空字幕帧尺寸必须与滤镜 buffer 源（编码尺寸）一致，
-           * 否则 av_buffersrc 每帧都会报 "Changing video frame properties" 并拒帧。 */
-          {
-            AVFrame *old_empty = *(filter_graph_des->subtitle_empty_frame);
-            av_frame_free(&*(filter_graph_des->subtitle_empty_frame));
-            gen_empty_layout_frame_yuva420p(filter_graph_des->subtitle_empty_frame,
-                                            enc_ctx->width, enc_ctx->height);
-            if (*(filter_graph_des->subtitle_frame) == old_empty)
-              *(filter_graph_des->subtitle_frame) = *(filter_graph_des->subtitle_empty_frame);
-          }
           if(task_handle_process_info&&task_handle_process_info->encodec_para&&task_handle_process_info->encodec_para->v_gop_size){
             enc_ctx->gop_size=task_handle_process_info->encodec_para->v_gop_size;
           }
@@ -777,10 +824,8 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
           }
 
           //设置音频滤镜描述 
-          AVBPrint arg;
-          av_bprint_init(&arg, 0, AV_BPRINT_SIZE_AUTOMATIC);
-          av_bprintf(&arg, "aformat=sample_fmts=%s",av_get_sample_fmt_name(enc_ctx->sample_fmt));
-          afilters_descr=arg.str;
+          snprintf(afilters_descr_buf, sizeof(afilters_descr_buf), "aformat=sample_fmts=%s",av_get_sample_fmt_name(enc_ctx->sample_fmt));
+          afilters_descr=afilters_descr_buf;
 
 
         }else{
@@ -900,6 +945,19 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
       av_log(ofmt_ctx,AV_LOG_ERROR, "Error occurred when opening output file %d \n", ret);
       goto end;
     }
+
+    /* 提前初始化动态文本字幕渲染器，避免首条字幕早于首个视频解码帧时 ass 仍为 NULL */
+    if (filter_graph_des->subtitle_stream_index >= 0 && !filter_graph_des->sub_frame) {
+      for (int oi = 0; oi < nb_output_streams; oi++) {
+        if (output_streams[oi] && output_streams[oi]->enc_ctx &&
+            output_streams[oi]->enc_ctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+          init_dynamic_subtitle_ass(filter_graph_des,
+                                    output_streams[oi]->enc_ctx->width,
+                                    output_streams[oi]->enc_ctx->height);
+          break;
+        }
+      }
+    }
     /*完成编解码context设置,开始读取packet，并逐packet处理
     */
 
@@ -993,20 +1051,25 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
 
           task_handle_process_info->handled_rate=1.00;
 
-          av_thread_message_queue_set_err_recv(*video_pkt_queue,AVERROR_EOF);
-          av_thread_message_queue_set_err_recv(*audio_pkt_queue,AVERROR_EOF);
+          if (video_pkt_queue && *video_pkt_queue)
+            av_thread_message_queue_set_err_recv(*video_pkt_queue,AVERROR_EOF);
+          if (audio_pkt_queue && *audio_pkt_queue)
+            av_thread_message_queue_set_err_recv(*audio_pkt_queue,AVERROR_EOF);
 
-          ret =pthread_join(vid,NULL);
-          if(ret){
-            av_log(NULL, AV_LOG_ERROR, "close video recv thread failed!\n");
-
+          /* 只 join 真正创建过的线程：没有音频流的片源 aid 是无效句柄 */
+          if (has_start_video_handle) {
+            ret =pthread_join(vid,NULL);
+            if(ret){
+              av_log(NULL, AV_LOG_ERROR, "close video recv thread failed!\n");
+            }
+            has_start_video_handle=false;
           }
-          has_start_video_handle=false;
-          ret =pthread_join(aid,NULL);
-          has_start_audio_handle=false;
-          if(ret){
-            av_log(NULL, AV_LOG_ERROR, "close audio recv thread failed!\n");
-
+          if (has_start_audio_handle) {
+            ret =pthread_join(aid,NULL);
+            has_start_audio_handle=false;
+            if(ret){
+              av_log(NULL, AV_LOG_ERROR, "close audio recv thread failed!\n");
+            }
           }
           goto end;
 
@@ -1095,7 +1158,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
                 //ret=pthread_create(&vid,NULL,only_dec_enc_native_cuda_video_codec_thread_func,handle_arg);
                 ret=pthread_create(&vid,NULL,all_subtitle_logo_native_video_codec_thread_func,handle_arg);
 
-                if(ret<0){
+                if(ret!=0){
 
                   goto end;
 
@@ -1137,6 +1200,8 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
 
             //处理滤镜 
 
+            int64_t send_dts = queue_video_pkt->dts;
+            void *send_ptr = (void *)queue_video_pkt;
             ret=av_thread_message_queue_send(*video_pkt_queue, &queue_video_pkt, 0);
             if(ret<0){
               //av_packet_free(queue_pkt);
@@ -1150,7 +1215,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
               continue;
 
             }else{
-              av_log(NULL,AV_LOG_INFO,"video pkt send to queue :%"PRId64" %d\n",queue_video_pkt->dts ,queue_video_pkt);
+              av_log(NULL,AV_LOG_INFO,"video pkt send to queue :%"PRId64" %p\n",send_dts,send_ptr);
               //av_packet_unref(pkt);
               continue;
 
@@ -1216,7 +1281,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
 
               for(int i=0;i<DEFAULT_AUDIO_THREADS;i++){
                 ret=pthread_create(&aid,NULL,filter_audio_codec_thread_func,handle_arg);
-                if(ret<0){
+                if(ret!=0){
 
                   goto end;
 
@@ -1258,6 +1323,8 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
 
             //处理滤镜 
 
+            int64_t send_dts = queue_audio_pkt->dts;
+            void *send_ptr = (void *)queue_audio_pkt;
             ret=av_thread_message_queue_send(*audio_pkt_queue, &queue_audio_pkt, 0);
             if(ret<0){
               //av_packet_free(queue_pkt);
@@ -1271,7 +1338,7 @@ int push2rtsp_sub_logo_thread(const char *video_file_path, const int video_index
               continue;
 
             }else{
-              av_log(NULL,AV_LOG_INFO,"audio pkt send to queue :%"PRId64" %d\n",queue_audio_pkt->dts ,queue_audio_pkt);
+              av_log(NULL,AV_LOG_INFO,"audio pkt send to queue :%"PRId64" %p\n",send_dts,send_ptr);
               //av_packet_unref(pkt);
               continue;
 
@@ -1501,7 +1568,65 @@ end:
     }
 
 
- int all_subtitle_logo_native_video_codec_thread_func(HandleVideoThreadArg *arg ){
+ 
+/* 把滤镜输出的帧等比缩放并加黑边到编码器尺寸（目标分辨率在服务端 resolution 指定）。
+ * 不改变源帧：*out 返回新帧，无需缩放时 *out 为 NULL。 */
+static int fit_frame_to_encoder(AVFrame *src, const AVCodecContext *enc, AVFrame **out)
+{
+    *out = NULL;
+    if (!enc || enc->width <= 0 || enc->height <= 0) return 0;
+    if (src->width == enc->width && src->height == enc->height) return 0;
+
+    int tw = enc->width, th = enc->height;
+    double ar = (double)src->width / (double)src->height;
+    int dw = tw, dh = (int)(tw / ar + 0.5);
+    if (dh > th) { dh = th; dw = (int)(th * ar + 0.5); }
+    dw -= dw % 2; dh -= dh % 2;
+    if (dw < 2 || dh < 2) return 0;
+
+    struct SwsContext *sws = sws_getContext(src->width, src->height, src->format,
+                                            dw, dh, enc->pix_fmt,
+                                            SWS_BICUBIC, NULL, NULL, NULL);
+    if (!sws) return AVERROR(EINVAL);
+
+    AVFrame *dst = av_frame_alloc();
+    dst->format = enc->pix_fmt;
+    dst->width = tw;
+    dst->height = th;
+    if (av_frame_get_buffer(dst, 32) < 0) { sws_freeContext(sws); av_frame_free(&dst); return AVERROR(ENOMEM); }
+    av_frame_copy_props(dst, src);
+
+    /* 黑边：有限范围 YUV 用 Y=16 / UV=128，其它格式清零 */
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(dst->format);
+    int is_yuv = desc && (desc->flags & AV_PIX_FMT_FLAG_PLANAR) && (dst->format == AV_PIX_FMT_YUV420P ||
+                  dst->format == AV_PIX_FMT_YUV420P10LE || dst->format == AV_PIX_FMT_YUV444P);
+    int nplanes = is_yuv ? 3 : 2;
+    for (int i = 0; i < nplanes && dst->data[i]; i++) {
+        int ph = (i == 0) ? th : ((dst->format == AV_PIX_FMT_NV12) ? th / 2 : th / 2);
+        uint8_t v = (i == 0) ? (is_yuv ? 16 : 0) : (is_yuv ? 128 : 0);
+        int rowbytes = (i == 0) ? dst->linesize[i] : ((dst->format == AV_PIX_FMT_NV12) ? dst->linesize[i] : dst->linesize[i]);
+        memset(dst->data[i], v, (size_t)rowbytes * ph);
+    }
+
+    /* 缩放到目标帧中央：按平面偏移写入（色度按 1/2 采样） */
+    int ox = ((tw - dw) / 2) & ~1, oy = ((th - dh) / 2) & ~1;
+    uint8_t *dp[4] = {0};
+    int ds[4] = {0};
+    for (int i = 0; i < nplanes && dst->data[i]; i++) {
+        int sub = (i == 0) ? 1 : 2;
+        dp[i] = dst->data[i] + (size_t)(oy / sub) * dst->linesize[i] + (size_t)(ox / sub) *
+                (1 + (dst->format == AV_PIX_FMT_NV12 ? 1 : 0));
+        ds[i] = dst->linesize[i];
+    }
+    int rc = sws_scale(sws, (const uint8_t * const *)src->data, src->linesize, 0, src->height, dp, ds);
+    sws_freeContext(sws);
+    if (rc <= 0) { av_frame_free(&dst); return AVERROR(EINVAL); }
+
+    *out = dst;
+    return 0;
+}
+
+int all_subtitle_logo_native_video_codec_thread_func(HandleVideoThreadArg *arg ){
       int ret=0;
       int64_t s_frame_pts;//,s_pkt_duration;
 
@@ -1525,7 +1650,7 @@ end:
       ;
 
       AVFrame *frame=av_frame_alloc();
-
+      
       //av_thread_message_flush(*video_pkt_queue);
 
       while(1){
@@ -1635,10 +1760,11 @@ end:
             AVBufferSrcParameters *main_buffersrc_par,*subtitle_buffersrc_par;
             /* CUDA 路径：scale 与 overlay(logo/字幕) 全部交给 CUDA 滤镜在 GPU 上完成 */
             bool gpu_graph = filter_graph_des->if_hw;
-            const char *main_src_name    = gpu_graph ? "buffer@main_src"   : "Parsed_buffer_0";
-            const char *logo_src_name    = gpu_graph ? "buffer@logo_src"   : "Parsed_buffer_1";
-            const char *sub_src_name     = gpu_graph ? "buffer@sub_src"    : "Parsed_buffer_2";
-            const char *result_sink_name = gpu_graph ? "buffersink@out"    : "Parsed_buffersink_5";
+            /* 两条路径都使用显式实例名，避免给 CPU 链加滤镜后 Parsed_* 自动编号错位 */
+            const char *main_src_name    = "buffer@main_src";
+            const char *logo_src_name    = "buffer@logo_src";
+            const char *sub_src_name     = "buffer@sub_src";
+            const char *result_sink_name = "buffersink@out";
             logo_frame=*(filter_graph_des->logo_frame);
             if(  *filter_graph==NULL ){
               AVFilterGraph *filter_graph_point;
@@ -1676,14 +1802,14 @@ end:
                       "buffer@sub_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[subtitle_buffer];"
                       "[subtitle_buffer]hwupload_cuda@sub_up[subtitle];"
                       "[main][logo]overlay_cuda@ov_logo=x=W-w:y=H-h-%d[main_logo];"
-                      "[main_logo][subtitle]overlay_cuda@ov_sub=x=(W-w)/2:y=H-h-%d[result];"
+                      "[main_logo][subtitle]overlay_cuda@ov_sub=x=(W-w)/2:y=H-h[result];"
                       "[result]scale_cuda@out_fmt=format=yuv420p[result_2];"
                       "[result_2]buffersink@out",
                       dec_ctx->width, dec_ctx->height, frame->format, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
                       (*enc_ctx)->width,(*enc_ctx)->height,
                       logo_frame->width,logo_frame->height,AV_PIX_FMT_RGBA,tb.num,tb.den,sar.num, sar.den,fr.num,fr.den,
                       (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
-                      ENCODE_ALIGN_BITS,ENCODE_ALIGN_BITS);
+                      ENCODE_ALIGN_BITS);
                 } else {
                   /* 软解回退：软件帧先 hwupload 到 GPU，再 scale_cuda */
                   av_bprintf(&args,
@@ -1694,28 +1820,32 @@ end:
                       "buffer@sub_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[subtitle_buffer];"
                       "[subtitle_buffer]hwupload_cuda@sub_up[subtitle];"
                       "[main][logo]overlay_cuda@ov_logo=x=W-w:y=H-h-%d[main_logo];"
-                      "[main_logo][subtitle]overlay_cuda@ov_sub=x=(W-w)/2:y=H-h-%d[result];"
+                      "[main_logo][subtitle]overlay_cuda@ov_sub=x=(W-w)/2:y=H-h[result];"
                       "[result]scale_cuda@out_fmt=format=yuv420p[result_2];"
                       "[result_2]buffersink@out",
                       dec_ctx->width, dec_ctx->height, frame->format, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
                       (*enc_ctx)->width,(*enc_ctx)->height,
                       logo_frame->width,logo_frame->height,AV_PIX_FMT_RGBA,tb.num,tb.den,sar.num, sar.den,fr.num,fr.den,
                       (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
-                      ENCODE_ALIGN_BITS,ENCODE_ALIGN_BITS);
+                      ENCODE_ALIGN_BITS);
                 }
               } else {
 
-                /* CPU 路径：保持原有 CPU overlay */
+                /* CPU 路径：主画面先缩放到目标像素（等比 + 黑边），再叠加 logo / 字幕，
+                 * 这样字幕帧（按 enc 尺寸渲染）与 logo 的坐标都落在目标画布上，不会错位。 */
                 av_bprintf(&args,
-                    "buffer=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[main];"
-                    "buffer=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[logo];"
-                    "buffer=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[subtitle];"
+                    "buffer@main_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[main_buffer];"
+                    "[main_buffer]scale@main_scale=%d:%d:force_original_aspect_ratio=decrease,"
+                    "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,format@main_fmt=yuv420p[main];"
+                    "buffer@logo_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[logo];"
+                    "buffer@sub_src=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d[subtitle];"
                     "[main][logo]overlay=x=W-w:y=H-h-%d[main_logo];"
-                    "[main_logo][subtitle]overlay=x=(W-w)/2:y=H-h-%d[result];"
-                    "[result]buffersink",
+                    "[main_logo][subtitle]overlay=x=(W-w)/2:y=H-h[result];"
+                    "[result]buffersink@out",
                     dec_ctx->width, dec_ctx->height,frame->format, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
+                    (*enc_ctx)->width, (*enc_ctx)->height, (*enc_ctx)->width, (*enc_ctx)->height,
                     logo_frame->width,logo_frame->height,AV_PIX_FMT_RGBA,tb.num,tb.den,sar.num, sar.den,fr.num,fr.den,
-                    (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,ENCODE_ALIGN_BITS,ENCODE_ALIGN_BITS);
+                    (*enc_ctx)->width, (*enc_ctx)->height,AV_PIX_FMT_YUVA420P, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,ENCODE_ALIGN_BITS);
               }
 
 
@@ -1807,9 +1937,9 @@ end:
                *
                * 初始化AssContext*/
 
-              if ((filter_graph_des->subtitle_path!=NULL&&strcmp(filter_graph_des->subtitle_path,"")>0&&filter_graph_des->ass==NULL)||(filter_graph_des->subtitle_stream_index>=0&&!(filter_graph_des->sub_frame)&&strcmp(filter_graph_des->subtitle_path,"")==0)){
+              if (filter_graph_des->subtitle_path!=NULL&&strcmp(filter_graph_des->subtitle_path,"")>0&&filter_graph_des->ass==NULL){
 
-                filter_graph_des->ass = (AssContext *)av_malloc(sizeof(AssContext));
+                filter_graph_des->ass = (AssContext *)av_mallocz(sizeof(AssContext));
                 filter_graph_des->ass->filename=filter_graph_des->subtitle_path;
                 filter_graph_des->ass->stream_index=-1;
                 filter_graph_des->ass->charenc=filter_graph_des->subtitle_charenc;
@@ -1830,11 +1960,7 @@ end:
                 config_input(filter_graph_des->ass, AV_PIX_FMT_RGBA,  (*enc_ctx)->width,(*enc_ctx)->height);
 
                 //config_input(filter_graph_des->ass, AV_PIX_FMT_RGBA,  3840,2160);
-                if(filter_graph_des->subtitle_stream_index>=0&&!(filter_graph_des->sub_frame)){
-                  //动态加载字幕文件
-                  init_subtitles_dynamic(filter_graph_des->ass,filter_graph_des->subtitle_dec_ctx);
-
-                }else if(endWith(filter_graph_des->ass->filename,LAOFMC_SUB_FILE_ASS_SUFFIX)){
+                if(endWith(filter_graph_des->ass->filename,LAOFMC_SUB_FILE_ASS_SUFFIX)){
                   //printf("@@@@@@@@@@@@@@@@@@@@@@@2345 %s %s \n",filter_graph_des->ass->filename,LAOFMC_SUB_FILE_ASS_SUFFIX);
                   init_ass(filter_graph_des->ass);
 
@@ -1845,10 +1971,9 @@ end:
                   init_subtitles(filter_graph_des->ass);
 
                 }
-
-
-
-
+              } else if (filter_graph_des->subtitle_stream_index>=0&&!(filter_graph_des->sub_frame)&&filter_graph_des->subtitle_path&&strcmp(filter_graph_des->subtitle_path,"")==0){
+                /* 正常情况下已在主循环前初始化；这里兜底（例如外部字幕为空但流内有字幕轨） */
+                init_dynamic_subtitle_ass(filter_graph_des, (*enc_ctx)->width, (*enc_ctx)->height);
               }
             }
 
@@ -1904,6 +2029,11 @@ end:
                 }
 
 
+                if(getenv("PGSDBG")){
+                  static int dbg_cnt=0;
+                  if((++dbg_cnt % 240)==1)
+                    fprintf(stderr,"PGSDBG branch ass=%p sub=%p st_idx=%d\n",(void*)filter_graph_des->ass,(void*)filter_graph_des->sub_frame,filter_graph_des->subtitle_stream_index);
+                }
                 //处理text字幕
                 //if (filter_graph_des->subtitle_path!=NULL&&strcmp(filter_graph_des->subtitle_path,"")>0&&filter_graph_des->ass!=NULL){
                 if (filter_graph_des->ass!=NULL){
@@ -1925,7 +2055,9 @@ end:
 
                   //printf("set empty %d \n",*(filter_graph_des->subtitle_frame)) ;
                   if(if_empty_subtitle){
-
+                    /* 有字幕 -> 无字幕：先释放这条字幕独占的帧，再换回共享空帧 */
+                    if(*(filter_graph_des->subtitle_frame)!=*(filter_graph_des->subtitle_empty_frame))
+                      av_frame_free(filter_graph_des->subtitle_frame);
                     *(filter_graph_des->subtitle_frame)=*(filter_graph_des->subtitle_empty_frame);
                   }else{
 
@@ -1933,6 +2065,10 @@ end:
                 }else if(filter_graph_des->sub_frame){
 
                   bool if_empty_subtitle=*(filter_graph_des->subtitle_frame)==*(filter_graph_des->subtitle_empty_frame)?true:false;
+                  /* handle_pgs_sub 内部用 (*frame)->pts 换算 time_ns 与 sub_frame->pts 比较，
+                   * 这里必须先给当前字幕帧（含共享空帧）打上本帧时间，否则 pts=NOPTS 会让
+                   * time_ns 变成 INT64_MIN，字幕永远判为“不该显示”。 */
+                  (*(filter_graph_des->subtitle_frame))->pts=s_frame_pts;
                   handle_pgs_sub(filter_graph_des->subtitle_frame,filter_graph_des->sub_frame,s_frame_pts, dec_ctx->time_base,&if_empty_subtitle);
 
                   if(if_empty_subtitle){
@@ -1945,18 +2081,23 @@ end:
 
 
                 } 
-                (*(filter_graph_des->subtitle_frame))->pts=s_frame_pts;
-                                if (!gpu_graph) {
-  subtitle_buffersrc_par=av_buffersrc_parameters_alloc();
-                  //memset(subtitle_buffersrc_par,0,sizeof(*subtitle_buffersrc_par));
-                  subtitle_buffersrc_par->width=(*(filter_graph_des->subtitle_frame))->width;
-                  subtitle_buffersrc_par->height=(*(filter_graph_des->subtitle_frame))->height;
-                  subtitle_buffersrc_par->format=AV_PIX_FMT_YUVA420P;
+                /* 与 bak 一致：位图字幕直接用小图 overlay（不做整幅画布）；
+                 * 没有字幕就送共享的固定空白小图 subtitle_empty_frame(10x10)，
+                 * 每帧按当前帧尺寸重置 buffer 源，overlay 的 x=(W-w)/2:y=H-h-40 自动归位。 */
+                AVFrame *sub_out = *(filter_graph_des->subtitle_frame);
+                bool sub_is_empty = (sub_out == *(filter_graph_des->subtitle_empty_frame));
+                sub_out->pts = s_frame_pts;
+                subtitle_buffersrc_par=av_buffersrc_parameters_alloc();
+                subtitle_buffersrc_par->width=sub_out->width;
+                subtitle_buffersrc_par->height=sub_out->height;
+                subtitle_buffersrc_par->format=AV_PIX_FMT_YUVA420P;
+                av_buffersrc_parameters_set(*subtitle_ctx,subtitle_buffersrc_par);
+                av_freep(&subtitle_buffersrc_par);
 
-                  av_buffersrc_parameters_set(*subtitle_ctx,subtitle_buffersrc_par);
-                }
+                ret = av_buffersrc_add_frame_flags(*subtitle_ctx, sub_out,AV_BUFFERSRC_FLAG_KEEP_REF);
+                if(getenv("PGSDBG"))
+                  fprintf(stderr,"PGSDBG add empty=%d frame=%dx%d ret=%d\n",sub_is_empty,sub_out->width,sub_out->height,ret);
 
-                ret = av_buffersrc_add_frame_flags(*subtitle_ctx, (*(filter_graph_des->subtitle_frame)),AV_BUFFERSRC_FLAG_KEEP_REF);
 
                 if(ret < 0){
                   av_log(NULL,"Error: av_buffersrc_add_frame failed\n",NULL);
@@ -2023,8 +2164,14 @@ end:
               }
               int ret_enc;
 
+              /* 目标分辨率（1080p/2160p）在这里统一落地：等比缩放 + 黑边补齐，
+               * 保证送到编码器的帧尺寸与 enc_ctx 一致（滤镜链输出的可能仍是源尺寸）。 */
+              AVFrame *fit = NULL;
+              fit_frame_to_encoder(frame, *enc_ctx, &fit);
+
               //printf("&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&4 %d \n",ret_enc);
-              ret_enc = avcodec_send_frame(*enc_ctx, frame);
+              ret_enc = avcodec_send_frame(*enc_ctx, fit ? fit : frame);
+              if (fit) av_frame_free(&fit);
               if (ret_enc < 0) {
                 av_frame_unref(frame);
                 av_log(NULL,AV_LOG_ERROR, "Error sending a frame for encoding %d \n",ret_enc);
@@ -2182,7 +2329,7 @@ end:
       ;
 
       AVFrame *frame=av_frame_alloc();
-
+      
       //av_thread_message_flush(*video_pkt_queue);
 
       while(1){

@@ -83,12 +83,21 @@ typedef struct OverlayContext {
 
 int overlay_image(OverlayContext *s,AVFrame *dst,AVFrame *src,int x,int y);
 
+#define SUB_CUE_MAX 16
 typedef struct SubtitleFrame{
     AVFrame *sub_frame;
     int64_t pts;
     int64_t duration;
 
     int is_display;
+
+    /* 位图字幕小队列：解码（demux 预读）比编码快，若只保留“最新一条”，
+     * 编码端还没播到的时间段就被后一条覆盖/清掉了，表现为字幕一闪而过或干脆看不到。
+     * 这里按 pts 排队，显示时按当前帧时间挑出该显示的那一条。 */
+    AVFrame *q_frame[SUB_CUE_MAX];
+    int64_t q_pts[SUB_CUE_MAX];
+    int64_t q_end[SUB_CUE_MAX];
+    int q_count;
 } SubtitleFrame;
 
 typedef struct image_s {

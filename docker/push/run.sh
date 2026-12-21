@@ -33,7 +33,7 @@ fi
 
 exec docker run --rm \
     --name "c-ffmpeg-$(date +%Y%m%d%H%M%S)-$$" \
-    --gpus all \
+    --device nvidia.com/gpu=all \
     --network host \
     -e NVIDIA_DRIVER_CAPABILITIES=all \
     -v "${CUDA_ROOT}:/opt/cuda:ro" \

@@ -29,6 +29,7 @@
  */
 //#include <ass/ass.h>
 
+#include <iconv.h>
 #include <libavutil/timestamp.h>
 #include <libavutil/fifo.h>
 #include <libavutil/opt.h>
@@ -1518,8 +1519,18 @@ int config_input(AssContext *ass, int format,int w,int h)
     //AssContext *ass = inlink->dst->priv;
 //printf("alpha flags:%d\n",ass->alpha);
 //
-    //这个ff_draw_init必须注销，不然会出现ass_frame_render出现空指针的段错误
-    //ff_draw_init(&ass->draw, format, ass->alpha ? FF_DRAW_PROCESS_ALPHA : 0);
+    /* 字幕多层合成要用 ff_blend_mask，它只认主机内存里的目标帧，
+     * 所以 draw 上下文必须按“目标帧的格式”初始化，且要处理 alpha
+     * （画布是 RGBA，alpha 不参与混合的话转成 YUVA 后整块是透明的）。
+     * 早先注释掉这行是因为传进来的是硬件格式导致 ff_draw_init 失败，
+     * 而返回值从来没检查过。这里按软件格式初始化并检查返回值。 */
+    memset(&ass->draw, 0, sizeof(ass->draw));
+    ass->sub_canvas_w = w;
+    ass->sub_canvas_h = h;
+    if (ff_draw_init(&ass->draw, format, FF_DRAW_PROCESS_ALPHA) < 0) {
+        av_log(NULL, AV_LOG_WARNING,
+               "subtitle: ff_draw_init(fmt=%d) 失败，多图层合成退回旧路径\n", format);
+    }
 //printf("@@@@@@@@@@@@@@@@@@@@@@@235 %d %d %d %d \n",w,h,FFMIN(INT_MAX, SIZE_MAX)/h,ass->renderer);
 //ass_set_storage_size(ass->renderer, w, h);
     ass_set_frame_size(ass->renderer, w, h);
@@ -1701,13 +1712,15 @@ s_frame_pts=frame->pts;
                                
                                "[main][logo]overlay=x=%d:y=%d[result];"
                                "[result]format=nv12[result_2];" 
-                               "[result_2]scale=%d:%d[result_3];"
+                               "[result_2]scale=%d:%d:force_original_aspect_ratio=decrease,"
+                               "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black[result_3];"
                                "[result_3]buffersink",
                                sw_frame->width, sw_frame->height, sw_frame->format, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
                                //logo_frame->width, logo_frame->height, logo_frame->format, logo_tb.num,logo_tb.den ,
                                //logo_sar.num,logo_sar.den, logo_fr.num, logo_fr.den,                       
                                logo_frame->width,logo_frame->height,logo_frame->format,1001,48000,2835,2835,24000,1001,
                                sw_frame->width-logo_frame->width,sw_frame->height-logo_frame->height,
+                               (*enc_ctx)->width,(*enc_ctx)->height,
                                (*enc_ctx)->width,(*enc_ctx)->height);
                                //sw_frame->width-logo_frame->width,sw_frame->height-logo_frame->height);
 
@@ -2320,13 +2333,15 @@ AVFilterContext *mainsrc_ctx_point,*logo_ctx_point,*resultsink_ctx_point ;
                                
                                "[main][logo]overlay=x=%d:y=%d[result];"
                                "[result]format=yuv420p[result_2];" 
-                               "[result_2]scale=%d:%d[result_3];"
+                               "[result_2]scale=%d:%d:force_original_aspect_ratio=decrease,"
+                               "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black[result_3];"
                                "[result_3]buffersink",
                                sw_frame->width, sw_frame->height, sw_frame->format, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
                                //logo_frame->width, logo_frame->height, logo_frame->format, logo_tb.num,logo_tb.den ,
                                //logo_sar.num,logo_sar.den, logo_fr.num, logo_fr.den,                       
                                logo_frame->width,logo_frame->height,logo_frame->format,1001,48000,2835,2835,24000,1001,
                                sw_frame->width-logo_frame->width,sw_frame->height-logo_frame->height,
+                               (*enc_ctx)->width,(*enc_ctx)->height,
                                (*enc_ctx)->width,(*enc_ctx)->height);
                                //sw_frame->width-logo_frame->width,sw_frame->height-logo_frame->height);
 
@@ -4116,6 +4131,76 @@ end:
     return ret;
 }
 
+/* libass 的 ass_read_file 只按 UTF-8/ASCII 解析，遇到 UTF-16 的 .ass 会解析出空 track。
+ * 这里先嗅探 BOM，UTF-16LE/BE 用 iconv 转成 UTF-8 再走 ass_read_memory。 */
+static ASS_Track *ass_read_file_autodetect(ASS_Library *library, const char *filename)
+{
+    FILE *fp = fopen(filename, "rb");
+    if (!fp)
+        return NULL;
+
+    long sz = -1;
+    if (fseek(fp, 0, SEEK_END) == 0) {
+        sz = ftell(fp);
+        rewind(fp);
+    }
+    if (sz <= 0) {
+        fclose(fp);
+        return NULL;
+    }
+
+    unsigned char *raw = malloc((size_t)sz + 1);
+    if (!raw) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t len = fread(raw, 1, (size_t)sz, fp);
+    fclose(fp);
+    raw[len] = '\0';
+
+    const char *enc = NULL;
+    unsigned char *text = raw;
+    size_t text_len = len;
+
+    if (len >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        enc = "UTF-16LE";
+        text = raw + 2;
+        text_len = len - 2;
+    } else if (len >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) {
+        enc = "UTF-16BE";
+        text = raw + 2;
+        text_len = len - 2;
+    } else if (len >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        text = raw + 3;
+        text_len = len - 3;
+    }
+
+    ASS_Track *track = NULL;
+    if (enc) {
+        iconv_t cd = iconv_open("UTF-8", enc);
+        if (cd != (iconv_t)-1) {
+            size_t out_cap = text_len * 2 + 16;
+            char *out = malloc(out_cap);
+            char *out_ptr = out;
+            size_t out_left = out_cap;
+            char *in_ptr = (char *)text;
+            size_t in_left = text_len;
+            if (out && iconv(cd, &in_ptr, &in_left, &out_ptr, &out_left) == 0) {
+                track = ass_read_memory(library, out, (size_t)(out_ptr - out), "UTF-8");
+            }
+            free(out);
+            iconv_close(cd);
+        }
+    } else if (text != raw) {
+        track = ass_read_memory(library, (char *)text, text_len, "UTF-8");
+    } else {
+        track = ass_read_file(library, filename, NULL);
+    }
+
+    free(raw);
+    return track;
+}
+
 av_cold int init_ass(AssContext *ass)
 {
     //AssContext *ass = ctx->priv;
@@ -4139,7 +4224,7 @@ av_cold int init_ass(AssContext *ass)
             avformat_find_stream_info(sfmt, NULL) < 0) {
             if (sfmt) avformat_close_input(&sfmt);
             av_packet_free(&spkt);
-            av_log(ass, AV_LOG_ERROR, "Could not open subtitle url '%s'\n", ass->filename);
+            av_log(NULL, AV_LOG_ERROR, "Could not open subtitle url '%s'\n", ass->filename);
             return AVERROR(EINVAL);
         }
         sid = av_find_best_stream(sfmt, AVMEDIA_TYPE_SUBTITLE, -1, -1, NULL, 0);
@@ -4162,24 +4247,23 @@ av_cold int init_ass(AssContext *ass)
         avformat_close_input(&sfmt);
         if (!buf || len == 0) {
             av_freep(&buf);
-            av_log(ass, AV_LOG_ERROR, "Subtitle url is empty '%s'\n", ass->filename);
+            av_log(NULL, AV_LOG_ERROR, "Subtitle url is empty '%s'\n", ass->filename);
             return AVERROR(EINVAL);
         }
         buf[len] = '\0';
         ass->track = ass_read_memory(ass->library, buf, len, ass->charenc);
         av_freep(&buf);
         if (!ass->track) {
-            av_log(ass, AV_LOG_ERROR, "Could not create a libass track from url '%s'\n", ass->filename);
+            av_log(NULL, AV_LOG_ERROR, "Could not create a libass track from url '%s'\n", ass->filename);
             return AVERROR(EINVAL);
         }
         return 0;
     }
 
- ass->track = ass_read_file(ass->library, ass->filename, NULL);
- 
+    ass->track = ass_read_file_autodetect(ass->library, ass->filename);
 //printf("set fonts:%d \n",ass->renderer);
  if (!ass->track) {
-        av_log(ass, AV_LOG_ERROR,
+        av_log(NULL, AV_LOG_ERROR,
                "Could not create a libass track when reading file '%s'\n",
                ass->filename);
         return AVERROR(EINVAL);
@@ -4423,6 +4507,10 @@ void ff_blend_mask(FFDrawContext *draw, FFDrawColor *color,
  void overlay_ass_image_cuda(AssContext *ass, AVFrame *picref,
                               const ASS_Image *image)
 {
+    /* draw 上下文没初始化（格式不支持/初始化失败）时直接跳过，
+     * 否则 ff_blend_mask 会解引用空的 draw->desc 直接崩。 */
+    if (!ass->draw.desc || !picref || !image)
+        return;
     for (; image; image = image->next) {
         uint8_t rgba_color[] = {AR(image->color), AG(image->color), AB(image->color), AA(image->color)};
         FFDrawColor color;
@@ -4437,6 +4525,9 @@ void ff_blend_mask(FFDrawContext *draw, FFDrawColor *color,
 void overlay_ass_image(AssContext *ass, AVFrame *picref,
                               const ASS_Image *image)
 {
+    /* 同 overlay_ass_image_cuda：draw 没初始化就别碰。 */
+    if (!ass->draw.desc || !picref || !image)
+        return;
     for (; image; image = image->next) {
         uint8_t rgba_color[] = {AR(image->color), AG(image->color), AB(image->color), AA(image->color)};
         FFDrawColor color;
@@ -4896,13 +4987,15 @@ AVFilterContext *mainsrc_ctx_point,*logo_ctx_point,*resultsink_ctx_point ;
                                
                                "[main][logo]overlay=x=%d:y=%d[result];"
                                "[result]format=nv12[result_2];" 
-                               "[result_2]scale=%d:%d[result_3];"
+                               "[result_2]scale=%d:%d:force_original_aspect_ratio=decrease,"
+                               "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black[result_3];"
                                "[result_3]buffersink",
                                input_streams[nb_input_streams-1]->dec_ctx->width, input_streams[nb_input_streams-1]->dec_ctx->height, input_streams[nb_input_streams-1]->dec_ctx->sw_pix_fmt, tb.num,tb.den,sar.num, sar.den,fr.num, fr.den,
                                //logo_frame->width, logo_frame->height, logo_frame->format, logo_tb.num,logo_tb.den ,
                                //logo_sar.num,logo_sar.den, logo_fr.num, logo_fr.den,                       
                                new_logo_frame->width,new_logo_frame->height,new_logo_frame->format,1001,48000,2835,2835,24000,1001,
                                input_streams[nb_input_streams-1]->dec_ctx->width-new_logo_frame->width,input_streams[nb_input_streams-1]->dec_ctx->height-new_logo_frame->height,
+                               enc_ctx->width,enc_ctx->height,
                                enc_ctx->width,enc_ctx->height);
                                //sw_frame->width-logo_frame->width,sw_frame->height-logo_frame->height);
 

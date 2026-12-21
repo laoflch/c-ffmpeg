@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# 启动常驻的 REST 推流服务容器（区别于 docker/push/run.sh 的一次性推流容器）。
+# 启动常驻的 REST 推流 / 指纹服务容器（区别于 docker/push/run.sh 的一次性推流容器）。
 #
-# 容器后台常驻、端口 8099 对外服务；推流任务通过 REST 接口创建，
-# 任务输入文件的绝对路径必须在容器内可见，因此下面把媒体目录按原路径只读挂载。
+# 容器后台常驻、端口 8099 对外服务。推流与指纹的输入一律通过 http(s) 流式地址
+# 传进来；本服务按无状态设计，不挂载媒体目录。
 #
 # 用法：./docker/server/run.sh [额外的 PushStreamServer 参数...]
 #
@@ -14,30 +14,29 @@
 #   IMAGE       镜像名，默认 c-ffmpeg-server:latest
 #   NAME        容器名，默认 c-ffmpeg-server
 #   PORT        服务端口，默认 8099
-#   CUDA_ROOT   宿主机 CUDA 目录，默认 /usr/local/cuda-11.8（只读挂载到容器 /opt/cuda）
-#   MEDIA_ROOTS 需要挂进容器的媒体根目录，空格分隔，默认 "/media /workspace"
+#   CUDA_ROOT   宿主机 CUDA 目录，默认 /usr/local/cuda（存在时只读挂载到容器 /opt/cuda）
 set -euo pipefail
 
 IMAGE="${IMAGE:-c-ffmpeg-server:latest}"
 NAME="${NAME:-c-ffmpeg-server}"
 PORT="${PORT:-8099}"
-CUDA_ROOT="${CUDA_ROOT:-/usr/local/cuda-11.8}"
-MEDIA_ROOTS="${MEDIA_ROOTS:-/media /workspace}"
+CUDA_ROOT="${CUDA_ROOT:-/usr/local/cuda}"
 
-MOUNTS=()
-for root in ${MEDIA_ROOTS}; do
-    [ -d "${root}" ] && MOUNTS+=(-v "${root}:${root}:ro")
-done
+mounts=()
+if [ -d "${CUDA_ROOT}" ]; then
+    mounts=(-v "${CUDA_ROOT}:/opt/cuda:ro")
+else
+    echo ">> 未找到 CUDA_ROOT=${CUDA_ROOT}，跳过 CUDA 运行时挂载（镜像内已带 NPP 依赖）" >&2
+fi
 
 exec docker run -d \
     --name "${NAME}" \
     --restart unless-stopped \
-    --gpus all \
+    --device nvidia.com/gpu=all \
     --network host \
     -e NVIDIA_DRIVER_CAPABILITIES=all \
-    -v "${CUDA_ROOT}:/opt/cuda:ro" \
+    "${mounts[@]}" \
     -v /usr/share/fonts:/usr/share/fonts:ro \
     -v /etc/fonts:/etc/fonts:ro \
     -v /etc/ssl/certs:/etc/ssl/certs:ro \
-    "${MOUNTS[@]+"${MOUNTS[@]}"}" \
     "${IMAGE}" -p "${PORT}" "$@"

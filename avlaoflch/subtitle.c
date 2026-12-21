@@ -775,7 +775,9 @@ SubtitleFrame *alloc_subtitle_frame(){
 
 image_t *gen_image(int width, int height)
 {
-    image_t *img = (image_t *)malloc(sizeof(image_t *));
+    /* 这里必须按结构体大小分配：image_t 有 width/height/stride/buffer 四个字段，
+     * 早先误写成 sizeof(image_t *)，只拿到 8 字节，写字段时直接踩坏堆头。 */
+    image_t *img = (image_t *)malloc(sizeof(image_t));
     img->width = width;
     img->height = height;
     img->stride = width * 4;

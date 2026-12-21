@@ -653,51 +653,48 @@ int simple_subtitle_codec_func(AVPacket *pkt,SubtitleFrame *subtitle_frame,AVCod
         for(size_t i=0;i<subtitle.num_rects;i++){
           AVSubtitleRect *sub_rect=subtitle.rects[i];
 
-
-
-          if(subtitle_frame->sub_frame==NULL){
-
-
-              subtitle_frame->sub_frame=av_frame_alloc();
-
-        
-          }else{
-              av_frame_unref(subtitle_frame->sub_frame);
+          /* PGS 等位图字幕：解码器有时不给 pts（AV_NOPTS_VALUE），此时必须回退到包时间 */
+          int64_t sub_pts = subtitle.pts;
+          if (sub_pts <= 0) {
+              sub_pts = av_rescale_q(pkt->pts, fmt_ctx->streams[pkt->stream_index]->time_base, AV_TIME_BASE_Q);
           }
+          if (sub_pts <= 0)
+              continue;
 
-
-          subtitle_frame->sub_frame->width=sub_rect->w;
-          subtitle_frame->sub_frame->height=sub_rect->h;
-          subtitle_frame->sub_frame->format=AV_PIX_FMT_YUVA420P;
-
-          ret=av_frame_get_buffer(subtitle_frame->sub_frame, 0);
+          /* 每条字幕独立成帧入队，不能复用同一帧：解码比编码快，旧条目还在等待显示 */
+          AVFrame *nf=av_frame_alloc();
+          nf->width=sub_rect->w;
+          nf->height=sub_rect->h;
+          nf->format=AV_PIX_FMT_YUVA420P;
+          ret=av_frame_get_buffer(nf, 0);
           if (ret<0){
-              printf("Error: fill new logo frame failed:%d \n",ret);
-
+              printf("Error: fill new subtitle frame failed:%d \n",ret);
+              av_frame_free(&nf);
+              continue;
           }
 
- //printf("frame:%d %d\n",sub_frame,subtitle_frame);
-          //将pgs的字幕转为
           struct SwsContext *sws_ctx= sws_getContext(sub_rect->w,sub_rect->h,AV_PIX_FMT_PAL8,sub_rect->w , sub_rect->h,AV_PIX_FMT_YUVA420P,SWS_BILINEAR,NULL,NULL,NULL);
-
-          
-          sws_scale(sws_ctx,(const uint8_t * const)sub_rect->data,sub_rect->linesize,0,sub_rect->h,subtitle_frame->sub_frame->data,subtitle_frame->sub_frame->linesize);
-
-
+          sws_scale(sws_ctx,(const uint8_t * const)sub_rect->data,sub_rect->linesize,0,sub_rect->h,nf->data,nf->linesize);
           sws_freeContext(sws_ctx);
 
-          //subtitle_frame->sub_frame=sub_frame;
+          if (subtitle_frame->q_count >= SUB_CUE_MAX){
+              av_frame_free(&subtitle_frame->q_frame[0]);
+              for (int k=1;k<SUB_CUE_MAX;k++){
+                  subtitle_frame->q_frame[k-1]=subtitle_frame->q_frame[k];
+                  subtitle_frame->q_pts[k-1]=subtitle_frame->q_pts[k];
+                  subtitle_frame->q_end[k-1]=subtitle_frame->q_end[k];
+              }
+              subtitle_frame->q_count=SUB_CUE_MAX-1;
+          }
+          int slot=subtitle_frame->q_count++;
+          subtitle_frame->q_frame[slot]=nf;
+          subtitle_frame->q_pts[slot]=sub_pts;
+          subtitle_frame->q_end[slot]=0;
 
-          subtitle_frame->pts=subtitle.pts;
-
+          subtitle_frame->sub_frame=nf;
+          subtitle_frame->pts=sub_pts;
           subtitle_frame->duration=subtitle.end_display_time-subtitle.start_display_time;
-
-          subtitle_frame->is_display=1;
-
-          printf("2 pts:%"PRId64" pkt pts:%"PRId64" start:%"PRId64" end:%"PRId64"\n",subtitle.pts,pkt->pts,subtitle.start_display_time,subtitle.end_display_time);
-
-
-
+          subtitle_frame->is_display = 1;
         }
         
 
@@ -710,10 +707,20 @@ int simple_subtitle_codec_func(AVPacket *pkt,SubtitleFrame *subtitle_frame,AVCod
 
             }else{*/
 
-                subtitle_frame->pts=subtitle.pts;
+                int64_t clear_pts = subtitle.pts;
+                if (clear_pts <= 0) {
+                    clear_pts = av_rescale_q(pkt->pts, fmt_ctx->streams[pkt->stream_index]->time_base, AV_TIME_BASE_Q);
+                }
+                subtitle_frame->pts=clear_pts;
                 subtitle_frame->duration=subtitle.end_display_time-subtitle.start_display_time;
+                /* 清屏包同样可能早到：只记录“结束时间”，由显示时按帧时间判断，
+                 * 不要立刻 is_display=0 把字幕提前撤掉。 */
+                if (subtitle_frame->q_count>0)
+                    subtitle_frame->q_end[subtitle_frame->q_count-1]=clear_pts;
            // }      //if(subtitle_frame->sub_frame){
-                av_frame_unref(subtitle_frame->sub_frame);
+                /* 不能 unref：该帧可能仍在队列里等待按时间显示，unref 会把它的
+                 * 缓冲区释放成 w/h=0，后续 overlay 收到空尺寸帧（日志里
+                 * "incoming frame - w: 0 h: 0 fmt: -1"）就再也不会出字幕了。 */
                 //av_frame_free(&(subtitle_frame->sub_frame));
                 //subtitle_frame->sub_frame=NULL;
             //}
@@ -724,6 +731,9 @@ int simple_subtitle_codec_func(AVPacket *pkt,SubtitleFrame *subtitle_frame,AVCod
         } 
       }else if(subtitle.format==1){
         //ass
+        if (!ass || !ass->track) {
+            av_log(NULL, AV_LOG_DEBUG, "subtitle: ass context not ready, skip text cue\n");
+        } else {
         int64_t start_time,duration; 
 
 
@@ -753,6 +763,7 @@ int simple_subtitle_codec_func(AVPacket *pkt,SubtitleFrame *subtitle_frame,AVCod
                     else
                         ass_process_chunk(ass->track, ass_line, strlen(ass_line), start_time, duration);
                 }
+        }
 
       }
   }
@@ -1519,6 +1530,7 @@ int push2rtsp_sub_logo(const char *video_file_path, const int video_index, const
     /*音频滤镜定义语句*/
     char *afilters_descr=NULL;
 
+    char afilters_descr_buf[256] = {0};
     /*初始化logo帧*/
     AVFrame *new_logo_frame=av_frame_alloc();
 
@@ -1872,10 +1884,8 @@ int push2rtsp_sub_logo(const char *video_file_path, const int video_index, const
                 //rtsp只支持acc音频编码,acc编码的采样格式为flp
                 enc_ctx->sample_fmt=AV_SAMPLE_FMT_FLTP;
                 //设置音频滤镜描述 
-                AVBPrint arg;
-                av_bprint_init(&arg, 0, AV_BPRINT_SIZE_AUTOMATIC);
-                av_bprintf(&arg, "aresample=%d,aformat=sample_fmts=%s",enc_ctx->sample_rate,av_get_sample_fmt_name(enc_ctx->sample_fmt));
-                afilters_descr=arg.str;
+                snprintf(afilters_descr_buf, sizeof(afilters_descr_buf), "aresample=%d,aformat=sample_fmts=%s",enc_ctx->sample_rate,av_get_sample_fmt_name(enc_ctx->sample_fmt));
+                afilters_descr=afilters_descr_buf;
 
 
             }else{

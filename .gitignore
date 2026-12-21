@@ -1,6 +1,8 @@
 *.sw[opm]
 *.log
 build
+build-asan/
+*.bak_*
 *.mkv
 *.ass
 video/
