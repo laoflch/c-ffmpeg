@@ -586,11 +586,10 @@ static int hs_prepare_cmd(HotSwitchTask *hs, const HotSwitchSubmit *cmd,
             return -1;
         }
         prep->subtitle_index = cmd->subtitle_index;
-        if (cmd->subtitle_index >= 0) {
-            /* 切内嵌字幕时自动关闭外挂字幕 */
-            prep->subtitle_req[0] = '\0';
-            prep->subtitle_eff[0] = '\0';
-        }
+        /* 切到内嵌字幕或关闭字幕（-1）时都要清掉当前外挂字幕，
+         * 否则从库内/上传字幕切回「内嵌字幕 -1」后外挂字幕仍会生效。 */
+        prep->subtitle_req[0] = '\0';
+        prep->subtitle_eff[0] = '\0';
         snprintf(prep->cmd_name, sizeof(prep->cmd_name), "%s", "subtitle");
     }
 

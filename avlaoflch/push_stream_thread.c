@@ -446,11 +446,13 @@ OutputStream *add_output_stream_cup(AVFormatContext *oc,  int output_stream_inde
   }else if (codec_type== AVMEDIA_TYPE_AUDIO){
     switch(codec_id){
       case AV_CODEC_ID_AAC:
-
-        //ost->enc = avcodec_find_encoder_by_name("aac");
-
-
-        ost->enc = avcodec_find_encoder_by_name("libfdk_aac");
+        /* 固定使用 FFmpeg 原生 aac 编码器。
+         * 之前优先 libfdk_aac，而本管线给 fdk 开了 latm=1，且 7.1 声道下
+         * 输出与 lal/HTTP-TS 的 AAC 配置不兼容，表现为 mpv 报
+         * "unspecified sample rate / 0 channels / Error decoding audio"。 */
+        ost->enc = avcodec_find_encoder_by_name("aac");
+        if (!ost->enc)
+          ost->enc = avcodec_find_encoder(codec_id);
         break;
 
 

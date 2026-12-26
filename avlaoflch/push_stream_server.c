@@ -87,6 +87,7 @@ typedef struct push_task {
 
     char *input;
     char *subtitle;
+    char *file_name;         /* 原始媒体文件名（前端传入，用于关联豆瓣字幕目录） */
     char *rtsp;
     char *logo;
     int video_index;
@@ -587,6 +588,7 @@ static void free_task(push_task *t)
         return;
     free(t->input);
     free(t->subtitle);
+    free(t->file_name);
     free(t->rtsp);
     free(t->logo);
     if (t->info)
@@ -781,6 +783,8 @@ static void render_task(str_buf *sb, const push_task *t, bool detail)
     if (detail) {
         sb_printf(sb, ",\"input\":");
         sb_json_str(sb, t->input);
+        sb_printf(sb, ",\"file_name\":");
+        sb_json_str(sb, t->file_name ? t->file_name : "");
         sb_printf(sb, ",\"subtitle\":");
         sb_json_str(sb, has_hss ? hss.subtitle : t->subtitle);
         sb_printf(sb, ",\"logo\":");
@@ -1794,6 +1798,7 @@ static void handle_create(struct mg_connection *c, struct mg_http_message *hm)
     char *input = mg_json_get_str(hm->body, "$.input");
     char *rtsp = mg_json_get_str(hm->body, "$.rtsp");
     char *subtitle = mg_json_get_str(hm->body, "$.subtitle");
+    char *file_name = mg_json_get_str(hm->body, "$.file_name");
     char *logo = mg_json_get_str(hm->body, "$.logo");
     char *codec_param = mg_json_get_str(hm->body, "$.codec");
     push_task *t = NULL;
@@ -1823,6 +1828,7 @@ static void handle_create(struct mg_connection *c, struct mg_http_message *hm)
     }
     t->input = strdup(input);
     t->subtitle = strdup(subtitle ? subtitle : "");
+    t->file_name = strdup(file_name ? file_name : "");
     t->rtsp = strdup(rtsp);
     t->logo = strdup(logo ? logo : default_logo_path());
     t->video_index = (int)mg_json_get_long(hm->body, "$.video_index", 0);
@@ -1974,6 +1980,7 @@ out:
     free(input);
     free(rtsp);
     free(subtitle);
+    free(file_name);
     free(logo);
     free(codec_param);
 }
